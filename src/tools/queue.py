@@ -44,6 +44,7 @@ VALID_TASK_TYPES = {
     "ticket_audit",
     "ticket_audit_complete",
     "pre_audit",
+    "fixcheck",
 }
 # `manual-then-auto` gates only its OWN leg: the dispatcher queues it for operator pickup
 # exactly like `semi-auto`, but every task spawned by the resulting session inherits `auto`.
@@ -229,6 +230,31 @@ FIXER_AGENTS = frozenset({"developer", "sysadmin", "fleet"})
 # (scripts/tests/test_handoff_seq_parity.py). Keep it a plain int literal, or both fail.
 HANDOFF_SEQ_MIN = 0
 HANDOFF_SEQ_MAX = 2
+
+# `fixcheck` is the code-review fix check of one repo (fixcheck-lane-2026-12 p2). The nightly
+# sweep submits it as its own identity, keyed one per repo, and task-dispatcher holds it in
+# `submitted` until the repo's verdict file reads READY, then starts developer headlessly. It
+# is the one type a non-agent identity can have auto-launched into an agent session, so the
+# shape is fixed here and the dispatcher checks every field again before it launches.
+#
+# SECURITY: the source check runs after `bind_actor`, so only the code-review-sweep token
+# can submit one. The same-uid limit of pre_audit applies (#1193 (id 1276)).
+FIXCHECK_TASK_TYPE = "fixcheck"
+# task-dispatcher holds a copy of each of these four; its tests/test_task_queue_vocabulary.py
+# fetches this file from main and fails CI on a mismatch. Keep them plain literals.
+FIXCHECK_SOURCE = "code-review-sweep"
+FIXCHECK_TARGET = "developer"
+# A repo name as host-forge/scripts' code-review-ledger.py writes it (its REPO_RE). No dots,
+# so `fixcheck-<repo>` is always a valid build_name.
+FIXCHECK_REPO_PATTERN = "[a-z0-9][a-z0-9-]{0,99}"
+# A successor task, after the first reached MAX_AMENDMENTS, takes the key
+# `fixcheck:<repo>:<n>`, 2 <= n <= this, so the full task can't absorb it.
+FIXCHECK_KEY_SEQ_MAX = 99
+# The launched developer session hands its task's mode to every task it submits
+# (FORGE_WORKFLOW_MODE). A fixcheck is the one launch a non-agent identity triggers, so it
+# can't choose that mode: `auto` here would make the session's children headless.
+FIXCHECK_WORKFLOW_MODE = "semi-auto"
+_FIXCHECK_KEY_RE = re.compile(rf"fixcheck:({FIXCHECK_REPO_PATTERN})(?::([1-9][0-9]{{0,1}}))?")
 
 # dedupe_key: a repeat submit from the same source to the same target with the same key is
 # absorbed into the open, unclaimed task instead of creating another (repo-watch-2026-12 p1,
@@ -575,6 +601,55 @@ def _pre_audit_error(
     # An approval gate on a self-addressed fixer is a stall, not a control.
     if requires_approval:
         return "pre_audit must not set requires_approval"
+    return None
+
+
+def _fixcheck_error(
+    source_agent: str,
+    target_agent: str,
+    build_name: str | None,
+    dedupe_key,
+    risk_level: str,
+    requires_approval: bool,
+    originating_task_id: str | None,
+    workflow_mode: str,
+) -> str | None:
+    """Why a `fixcheck` task is refused, or None. dedupe_key has been stripped, not checked."""
+    if source_agent != FIXCHECK_SOURCE:
+        return f"fixcheck source_agent must be {FIXCHECK_SOURCE!r}, not {source_agent!r}"
+    if target_agent != FIXCHECK_TARGET:
+        return f"fixcheck target_agent must be {FIXCHECK_TARGET!r}, not {target_agent!r}"
+    m = _FIXCHECK_KEY_RE.fullmatch(dedupe_key) if isinstance(dedupe_key, str) else None
+    if m is None:
+        return (
+            f"fixcheck dedupe_key must be 'fixcheck:<repo>' or 'fixcheck:<repo>:<n>' "
+            f"(<repo> matching {FIXCHECK_REPO_PATTERN}), not {dedupe_key!r}"
+        )
+    if m.group(2) is not None and not 2 <= int(m.group(2)) <= FIXCHECK_KEY_SEQ_MAX:
+        return (
+            f"fixcheck dedupe_key successor number must be 2-{FIXCHECK_KEY_SEQ_MAX}, "
+            f"not {m.group(2)}"
+        )
+    repo = m.group(1)
+    if build_name != f"fixcheck-{repo}":
+        return (
+            f"fixcheck build_name must be 'fixcheck-{repo}' for dedupe_key {dedupe_key!r}, "
+            f"not {build_name!r}"
+        )
+    # One posture per key, so a repeat never forks a second task (see _RISK_RANK).
+    if risk_level != "low":
+        return f"fixcheck risk_level must be 'low', not {risk_level!r}"
+    if requires_approval:
+        return (
+            "fixcheck must not set requires_approval: the dispatcher launches it on a READY verdict"
+        )
+    if originating_task_id is not None:
+        return "fixcheck must not carry originating_task_id"
+    if workflow_mode != FIXCHECK_WORKFLOW_MODE:
+        return (
+            f"fixcheck workflow_mode must be {FIXCHECK_WORKFLOW_MODE!r}, not {workflow_mode!r}: "
+            "the launched session passes it to every task it submits"
+        )
     return None
 
 
@@ -1055,9 +1130,22 @@ def submit_task_handler(
         )
         if err:
             return {"ok": False, "error": err}
+    if isinstance(dedupe_key, str):
+        dedupe_key = dedupe_key.strip()
+    if task_type == FIXCHECK_TASK_TYPE:
+        err = _fixcheck_error(
+            source_agent,
+            target_agent,
+            build_name,
+            dedupe_key,
+            risk_level,
+            requires_approval,
+            originating_task_id,
+            workflow_mode,
+        )
+        if err:
+            return {"ok": False, "error": err}
     if dedupe_key is not None:
-        if isinstance(dedupe_key, str):
-            dedupe_key = dedupe_key.strip()
         err = _dedupe_key_error(dedupe_key, task_type, originating_task_id)
         if err:
             return {"ok": False, "error": err}
