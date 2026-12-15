@@ -4,6 +4,33 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-15
+
+### Added
+
+- **`dedupe_key` on `submit_task`** (repo-watch-2026-12 p1, #1680 (id 1763)). A repeat submit
+  from the same source to the same target with the same key is absorbed into the open,
+  unclaimed task (`submitted`, `approved`, `pending-approval` or `parked`) instead of creating
+  another. The existing task keeps its id, status, history and description; it gains a
+  bounded `dedupe` block (`absorbed_count`, `last_absorbed_at`, the last 5 absorbed submits)
+  and its priority is raised, never lowered. An `in-progress`, terminal or `routing-failed`
+  task never absorbs, and neither does a repeat with a stricter approval posture (a higher
+  `risk_level`, or `requires_approval` when the task lacks it or is already `approved` or
+  `parked`). The key matches only tasks whose
+  `source_agent` is the submitter's, so one agent cannot suppress another's through this
+  server (a same-uid direct writer can; #1193 (id 1276)). Keys are lowercase. Refused on `notify`, `audit`, `ticket_audit` and `pre_audit`, and with
+  `originating_task_id`. A per-key lock makes concurrent submits with one key leave one task.
+  The response carries `absorbed` (and `absorbed_count` when true). No new status and no new
+  lifecycle event type: an absorb that raises the priority, or is the first at a status past
+  `submitted`, emits `task.amended`. Absorbed text is reference only: no approval surface
+  shows it, so an approval never covers it. A failed write of the announcement mark is logged
+  (`task.absorb_mark_skipped`) and the submit still reports the absorb.
+
+### Fixed
+
+- README: the per-task `.locks/` flocks were described as preventing races with the
+  dispatcher. The dispatcher doesn't take them. The text now says so.
+
 ## [0.16.0] - 2026-11-02
 
 ### Added

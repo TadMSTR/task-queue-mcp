@@ -107,6 +107,7 @@ def submit_task(
     build_name: str | None = None,
     audit_round: int | None = None,
     handoff_seq: int | None = None,
+    dedupe_key: str | None = None,
 ) -> dict:
     """
     Submit a new task to the queue.
@@ -142,11 +143,31 @@ def submit_task(
       the queue.
     handoff_seq: 0-2, required for task_type pre_audit and refused on every other type.
       0 is the first fixer session of a round; 1 and 2 are relays.
+    dedupe_key: optional, 1-128 of a-z 0-9 : . _ / - (first a letter or digit). Lowercase
+      only: lowercase owner and repo names yourself, e.g. "dependabot:tadmstr/<repo>". If
+      a task you submitted to the same target_agent with the same key is still unclaimed
+      (submitted, approved, pending-approval or parked), this submit is ABSORBED into it:
+      no new task is written, the existing task's `dedupe` block records it
+      (absorbed_count, last_absorbed_at, the last 5 submits' summary and description), its
+      priority is raised to this submit's if higher and never lowered, and its original
+      description is unchanged. A key matches only tasks whose source_agent is yours (a
+      record written straight into the queue dir by a same-uid process can claim any
+      source_agent). An in-progress, finished or routing-failed task never absorbs, and
+      neither does a task when this submit's risk_level is higher than its, or this submit
+      sets requires_approval and the task did not, or did but is already approved or
+      parked. An in-progress task is no longer open, so the submit creates a new task that
+      takes the later repeats. A stricter submit also creates a new task, but the looser
+      one stays open: later repeats with the stricter posture go to the new task, and
+      repeats with the old posture still go to the old one. Refused on notify, audit,
+      ticket_audit and pre_audit, and with originating_task_id. An open task with the key
+      but a different task_type is an error. Write the description so a newer submit adds
+      nothing the task needs: absorbed text is kept for reference only.
     source_agent must be your own authenticated identity; you cannot file a task as
       another agent.
     Returns: {ok, task_id, filename} on success, plus auto_closed_task_id when a parent was
     closed and status/self_terminal for a self-terminal type; or {ok: false, error} on
-    failure.
+    failure. With dedupe_key: {ok, task_id, filename, absorbed: false} when a task was
+    created, {ok, task_id, absorbed: true, absorbed_count} when it was absorbed.
     """
     # source_agent is an identity claim, not just a label — the submit-time auto-close
     # decides the return shape from it, so spoofing it is a route to terminally closing
@@ -172,6 +193,7 @@ def submit_task(
         build_name=build_name,
         audit_round=audit_round,
         handoff_seq=handoff_seq,
+        dedupe_key=dedupe_key,
     )
 
 

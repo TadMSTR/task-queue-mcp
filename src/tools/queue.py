@@ -1,5 +1,6 @@
 import fcntl
 import glob
+import hashlib
 import logging
 import os
 import re
@@ -228,6 +229,42 @@ FIXER_AGENTS = frozenset({"developer", "sysadmin", "fleet"})
 # (scripts/tests/test_handoff_seq_parity.py). Keep it a plain int literal, or both fail.
 HANDOFF_SEQ_MIN = 0
 HANDOFF_SEQ_MAX = 2
+
+# dedupe_key: a repeat submit from the same source to the same target with the same key is
+# absorbed into the open, unclaimed task instead of creating another (repo-watch-2026-12 p1,
+# #1680 (id 1763)). A producer that resubmits on every run, like the repo-watch poller, then
+# keeps one waiting task per key however long it waits.
+#
+# SECURITY: the match is scoped by source_agent, which bind_actor ties to the bearer token.
+# Without that, any identity could suppress another's task to a target by submitting its key
+# first. Keep the scoping and DEDUPE_ABSORB_STATUSES exactly as they are: widening either is
+# Ted's decision, not a refactor.
+_DEDUPE_KEY_RE = re.compile(r"[a-z0-9][a-z0-9:._/-]{0,127}")
+# Nobody has started these. Never `in-progress`: the claiming agent may already have read
+# the state, so a new submit makes a new task and that one takes the later repeats. Never
+# `routing-failed`: it belongs to the dispatcher's retry loop.
+DEDUPE_ABSORB_STATUSES = frozenset({"submitted", "approved", "pending-approval", "parked"})
+# Types whose lifecycle a merge would corrupt: a self-terminal record is finished on write,
+# an audit is one round of one build, and a pre_audit names one handoff file.
+DEDUPE_REFUSED_TASK_TYPES = frozenset(
+    SELF_TERMINAL_TASK_TYPES | AUDIT_TASK_TYPES | {PRE_AUDIT_TASK_TYPE}
+)
+# The `dedupe.recent` ring: the last few absorbed submits, so a task that waits a year does
+# not grow without bound. Each entry's text is capped like an amendment.
+DEDUPE_RECENT_MAX = 5
+# An absorb re-reads the record if it changed while being rewritten. The dispatcher writes
+# queue files without .locks/, so this is the only guard against reverting its write.
+_DEDUPE_WRITE_ATTEMPTS = 3
+_PRIORITY_RANK = {"normal": 0, "high": 1, "urgent": 2}
+# An absorb never loosens approval: a repeat whose risk_level ranks above the open task's, or
+# that asks for approval the task was not submitted with or has already had, is not absorbed.
+# The dispatcher decides approval once, on the submitted record, so text folded into an
+# approved task would reach its agent without the approval the repeat asked for.
+_RISK_RANK = {"low": 0, "medium": 1, "high": 2}
+# The statuses at which a repeat asking for approval may still be absorbed: no approval has
+# been given yet, so none is reused for the repeat. The approval notice and the operator panel
+# don't show absorbed text, so the decision still to come does not review it either.
+_AWAITING_APPROVAL = frozenset({"submitted", "pending-approval"})
 
 # context_refs validation: enforce absolute paths (must start with '/').
 # Trust model: we do not restrict to a specific prefix allowlist — consumers
@@ -591,6 +628,301 @@ def _inherited_audit_round(
         return None
 
 
+def _dedupe_key_error(dedupe_key, task_type: str, originating_task_id: str | None) -> str | None:
+    """Why a dedupe_key is refused, or None. The caller has already stripped it."""
+    if not isinstance(dedupe_key, str) or not _DEDUPE_KEY_RE.fullmatch(dedupe_key):
+        return (
+            f"Invalid dedupe_key: {dedupe_key!r} — lowercase letters, digits and ':._/-', "
+            f"starting with a letter or digit, 1-128 characters"
+        )
+    if task_type in DEDUPE_REFUSED_TASK_TYPES:
+        return f"dedupe_key is not allowed on task_type {task_type!r}"
+    # An absorbed submit writes no task, so the auto-close of its parent would never run
+    # and the parent would stay open.
+    if originating_task_id is not None:
+        return "dedupe_key must not be combined with originating_task_id"
+    return None
+
+
+@contextmanager
+def _dedupe_lock(queue_dir: str, source_agent: str, target_agent: str, dedupe_key: str):
+    """
+    The per-key lock held across the scan and the absorb or create.
+
+    Hashed, so no part of the key reaches a path. Lock order is always this, then
+    _task_lock. No other path takes a key lock, so it cannot deadlock against update_task.
+    """
+    digest = hashlib.sha256(f"{source_agent}|{target_agent}|{dedupe_key}".encode()).hexdigest()
+    lock_dir = os.path.join(queue_dir, ".locks")
+    os.makedirs(lock_dir, exist_ok=True)
+    with open(os.path.join(lock_dir, f"dedupe-{digest[:32]}.lock"), "w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _dedupe_match(task: dict, source_agent: str, target_agent: str, dedupe_key: str) -> bool:
+    # The record is YAML any direct writer can produce. A list-valued status is unhashable,
+    # and one such record must not make every later submit with its key raise.
+    status = task.get("status")
+    return (
+        task.get("dedupe_key") == dedupe_key
+        and task.get("source_agent") == source_agent
+        and task.get("target_agent") == target_agent
+        and isinstance(status, str)
+        and status in DEDUPE_ABSORB_STATUSES
+    )
+
+
+def _file_identity(path: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _posture_covers(task: dict, risk_level: str, requires_approval: bool) -> bool:
+    """Whether the open task's approval posture is at least as strict as the repeat's.
+
+    An unreadable risk_level on the record covers nothing, so a malformed record never
+    absorbs a submit it can't be shown to cover. A repeat that asks for approval is
+    covered only by a task that asked for it too and is still waiting on that decision:
+    an approval already given (`approved`, or `parked`, which may have been) was for the
+    first text, not the repeat's. The decision still to come doesn't review the repeat's
+    text either (no approval surface shows `dedupe.recent`), which is why absorbed text is
+    reference only.
+    """
+    task_risk = task.get("risk_level")
+    task_rank = _RISK_RANK.get(task_risk, -1) if isinstance(task_risk, str) else -1
+    if _RISK_RANK[risk_level] > task_rank:
+        return False
+    if not requires_approval:
+        return True
+    return task.get("requires_approval") is True and task.get("status") in _AWAITING_APPROVAL
+
+
+def _mark_announced(path: str, task_id: str, status: str, absorbed_at: str) -> None:
+    """Record that the absorb at absorbed_at announced status. Caller holds _task_lock.
+
+    Skipped if the record changed since that absorb wrote it. The next absorb at the same
+    status then announces again: a repeated event at worst, never a missing one.
+    """
+    seen = _file_identity(path)
+    task = _load_task_file(path)
+    if task is None or task.get("id") != task_id or task.get("status") != status:
+        return
+    block = task.get("dedupe")
+    if not isinstance(block, dict) or block.get("last_absorbed_at") != absorbed_at:
+        return
+    block["announced_status"] = status
+    if _file_identity(path) != seen:
+        return
+    _write_task_atomic(path, task)
+
+
+def _absorb(
+    queue_dir: str,
+    task_id: str,
+    source_agent: str,
+    target_agent: str,
+    dedupe_key: str,
+    task_type: str,
+    summary: str,
+    description: str,
+    priority: str,
+    risk_level: str,
+    requires_approval: bool,
+) -> dict | None:
+    """
+    Fold a repeat submit into open task task_id. The result dict, or None when the task
+    no longer qualifies (claimed, finished or moved since the scan), so the caller tries
+    the next candidate or creates a new task.
+
+    Writes no history entry: an absorb changes no status, and a history line per absorb
+    would grow without bound on a task a poller resubmits every run. It emits task.amended
+    only when the absorb raises the priority, or is the first at a status past `submitted`
+    (text arriving after approval), so the routine repeats stay quiet.
+    """
+    with _task_lock(queue_dir, task_id):
+        for _ in range(_DEDUPE_WRITE_ATTEMPTS):
+            found = _find_in([(queue_dir, LOCATION_QUEUE)], task_id)
+            if found is None:
+                return None
+            # Stat, then read: a write after the stat changes the identity checked below.
+            # The other order misses a write that lands between the read and the stat.
+            path = found["_path"]
+            seen = _file_identity(path)
+            task = _load_task_file(path)
+            if (
+                task is None
+                or task.get("id") != task_id
+                or not _dedupe_match(task, source_agent, target_agent, dedupe_key)
+            ):
+                return None
+            if task.get("task_type") != task_type:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"dedupe_key {dedupe_key!r} already names open task {task_id} of "
+                        f"task_type {task.get('task_type')!r}, not {task_type!r}"
+                    ),
+                }
+            if not _posture_covers(task, risk_level, requires_approval):
+                return None
+
+            now = _now()
+            status = task.get("status")
+            block = task.get("dedupe")
+            if not isinstance(block, dict):
+                block = {}
+            count = block.get("absorbed_count")
+            count = (count if isinstance(count, int) and not isinstance(count, bool) else 0) + 1
+            recent = block.get("recent")
+            recent = list(recent) if isinstance(recent, list) else []
+            recent.append(
+                {
+                    "at": now,
+                    "status": status,
+                    "summary": summary[:MAX_AMENDMENT_CHARS],
+                    "description": (description or "")[:MAX_AMENDMENT_CHARS],
+                }
+            )
+            # The last status an absorb announced. One event per status reached, not per
+            # absorb: bounded by the number of statuses, however often the poller runs. An
+            # absorb at `submitted` clears it, so a requeued task announces again.
+            announced = block.get("announced_status")
+            announce = status != "submitted" and announced != status
+            task["dedupe"] = {
+                "key": dedupe_key,
+                "absorbed_count": count,
+                "last_absorbed_at": now,
+                "recent": recent[-DEDUPE_RECENT_MAX:],
+            }
+            # A new mark goes on only after its event is out (_mark_announced): written first,
+            # one failed emit would silence this status for good.
+            if status != "submitted" and not announce:
+                task["dedupe"]["announced_status"] = status
+
+            # Raised, never lowered. payload.description is left alone: the original
+            # instruction is append-only, the same rule as amend_task.
+            payload = task.get("payload")
+            if not isinstance(payload, dict):
+                payload = {}
+                task["payload"] = payload
+            old_priority = payload.get("priority")
+            old_rank = _PRIORITY_RANK.get(old_priority, -1) if isinstance(old_priority, str) else -1
+            raised = _PRIORITY_RANK[priority] > old_rank
+            if raised:
+                payload["priority"] = priority
+
+            # Same file as when it was read, or read it again. Narrows, but cannot close,
+            # the window in which a dispatcher write (no flock) lands between the read and
+            # the rename; the same exposure amend_task and update_task have.
+            if _file_identity(path) != seen:
+                continue
+            _write_task_atomic(path, task)
+            if raised or announce:
+                written = events.emit(
+                    queue_dir, task, status, status, source_agent, action=events.ACTION_AMEND
+                )
+                if announce and written is not None:
+                    # The absorb is on disk and its event is out. A mark that fails costs a
+                    # repeated event at worst, so it must not turn the absorb into an error
+                    # the caller retries (audit R3-02).
+                    try:
+                        _mark_announced(path, task_id, status, now)
+                    except Exception as exc:
+                        logger.warning(
+                            "task.absorb_mark_skipped id=%s status=%s: %s",
+                            task_id[:8],
+                            status,
+                            type(exc).__name__,
+                        )
+            logger.info(
+                "task.absorbed id=%s key=%s count=%d status=%s raised=%s",
+                task_id[:8],
+                dedupe_key,
+                count,
+                status,
+                raised,
+            )
+            return {"ok": True, "task_id": task_id, "absorbed": True, "absorbed_count": count}
+
+    logger.warning(
+        "task.absorb_skipped id=%s key=%s: record kept changing under the absorb",
+        task_id[:8],
+        dedupe_key,
+    )
+    return None
+
+
+def _absorb_into_open(
+    queue_dir: str,
+    source_agent: str,
+    target_agent: str,
+    dedupe_key: str,
+    task_type: str,
+    summary: str,
+    description: str,
+    priority: str,
+    risk_level: str,
+    requires_approval: bool,
+) -> dict | None:
+    """Absorb into the oldest open task with this key, or None if there is none.
+
+    Only the queue root is scanned: an archived record is finished, and a dead letter
+    belongs to the requeue path, never to a producer.
+    """
+    records: list[dict] = []
+    _load_dir(queue_dir, LOCATION_QUEUE, records)
+    candidates = [r for r in records if _dedupe_match(r, source_agent, target_agent, dedupe_key)]
+    candidates.sort(key=_created_sort_key)
+    for candidate in candidates:
+        # The id comes from queue YAML and goes into _task_lock's path, so it gets the same
+        # UUID check every handler gives a caller's task_id.
+        task_id = candidate.get("id")
+        if not _is_uuid(task_id):
+            continue
+        result = _absorb(
+            queue_dir,
+            task_id,
+            source_agent,
+            target_agent,
+            dedupe_key,
+            task_type,
+            summary,
+            description,
+            priority,
+            risk_level,
+            requires_approval,
+        )
+        if result is not None:
+            return result
+    return None
+
+
+def _created_sort_key(task: dict) -> datetime:
+    # A naive and an aware datetime can't be compared, so one hand-written naive `created`
+    # would make every later submit with the key raise. A naive value is read as UTC.
+    created = task.get("created")
+    if not isinstance(created, datetime):
+        return datetime.min.replace(tzinfo=UTC)
+    return created if created.tzinfo is not None else created.replace(tzinfo=UTC)
+
+
+def _is_uuid(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
 def submit_task_handler(
     source_agent: str,
     target_agent: str,
@@ -608,6 +940,7 @@ def submit_task_handler(
     build_name: str | None = None,
     audit_round: int | None = None,
     handoff_seq: int | None = None,
+    dedupe_key: str | None = None,
 ) -> dict:
     if context_refs is None:
         context_refs = []
@@ -722,6 +1055,12 @@ def submit_task_handler(
         )
         if err:
             return {"ok": False, "error": err}
+    if dedupe_key is not None:
+        if isinstance(dedupe_key, str):
+            dedupe_key = dedupe_key.strip()
+        err = _dedupe_key_error(dedupe_key, task_type, originating_task_id)
+        if err:
+            return {"ok": False, "error": err}
 
     # A security return is task_type `build`, so it can never carry a round of its own. It
     # inherits one from the audit it answers. Read from the queue, never from the caller.
@@ -730,6 +1069,70 @@ def submit_task_handler(
             queue_dir, originating_task_id, build_name, source_agent, target_agent, task_type
         )
 
+    create = dict(
+        source_agent=source_agent,
+        target_agent=target_agent,
+        task_type=task_type,
+        summary=summary,
+        description=description,
+        risk_level=risk_level,
+        requires_approval=requires_approval,
+        priority=priority,
+        context_refs=context_refs,
+        ttl_days=ttl_days,
+        workflow_mode=workflow_mode,
+        originating_task_id=originating_task_id,
+        queue_dir=queue_dir,
+        build_name=build_name,
+        audit_round=audit_round,
+        handoff_seq=handoff_seq,
+    )
+    if dedupe_key is None:
+        return _create_task(**create)
+
+    # The key lock covers the scan and the absorb or the create, so two concurrent submits
+    # with one key cannot both find nothing and both create.
+    with _dedupe_lock(queue_dir, source_agent, target_agent, dedupe_key):
+        absorbed = _absorb_into_open(
+            queue_dir,
+            source_agent,
+            target_agent,
+            dedupe_key,
+            task_type,
+            summary,
+            description,
+            priority,
+            risk_level,
+            requires_approval,
+        )
+        if absorbed is not None:
+            return absorbed
+        result = _create_task(**create, dedupe_key=dedupe_key)
+    result["absorbed"] = False
+    return result
+
+
+def _create_task(
+    *,
+    source_agent: str,
+    target_agent: str,
+    task_type: str,
+    summary: str,
+    description: str,
+    risk_level: str,
+    requires_approval: bool,
+    priority: str,
+    context_refs: list,
+    ttl_days: int,
+    workflow_mode: str,
+    originating_task_id: str | None,
+    queue_dir: str,
+    build_name: str | None,
+    audit_round: int | None,
+    handoff_seq: int | None,
+    dedupe_key: str | None = None,
+) -> dict:
+    """Write a new task record. submit_task_handler has validated every argument."""
     task_id = str(uuid.uuid4())
     now = _now()
     slug = task_id[:8]
@@ -813,6 +1216,8 @@ def submit_task_handler(
         task["audit_round"] = audit_round
     if handoff_seq is not None:
         task["handoff_seq"] = handoff_seq
+    if dedupe_key is not None:
+        task["dedupe_key"] = dedupe_key
 
     _write_task_atomic(path, task)
 

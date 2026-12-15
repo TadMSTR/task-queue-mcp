@@ -418,3 +418,66 @@ def test_park_and_unpark_notes_name_the_acting_agent(server, victim_task, as_vic
     notes = [h["note"] for h in server.get_task(victim_task)["history"][-2:]]
     assert notes == [f"Parked by {VICTIM}", f"Unparked by {VICTIM} (→ in-progress)"]
     assert not any("operator" in n for n in notes)
+
+
+# --------------------------------------------------------------------------- #
+# dedupe_key: one agent must not be able to suppress another's task
+# --------------------------------------------------------------------------- #
+
+DEDUPE_KEY = "dependabot:tadmstr/agent-bus"
+
+
+def _seed_keyed(server, source, target=VICTIM, summary="s"):
+    return server.submit_task(
+        source_agent=source,
+        target_agent=target,
+        task_type="build",
+        summary=summary,
+        description="d",
+        dedupe_key=DEDUPE_KEY,
+    )
+
+
+def test_cannot_absorb_another_agents_task_by_reusing_its_key(server, monkeypatch, tmp_path):
+    """
+    research's keyed task is waiting. The attacker submits the same key to the same target.
+    It must get a task of its own, and research's record must be untouched. If the key
+    matched across sources, the attacker's text would ride inside research's task, and a
+    key submitted first would swallow research's later submits.
+    """
+    monkeypatch.setattr(auth_mod, "resolve_identity", lambda: "research")
+    victim = _seed_keyed(server, "research")
+    before = (tmp_path / victim["filename"]).read_text()
+
+    monkeypatch.setattr(auth_mod, "resolve_identity", lambda: ATTACKER)
+    out = _seed_keyed(server, ATTACKER, summary="injected")
+
+    assert out["ok"] is True
+    assert out["absorbed"] is False
+    assert out["task_id"] != victim["task_id"]
+    assert (tmp_path / victim["filename"]).read_text() == before
+
+
+def test_a_key_submitted_first_does_not_swallow_another_agents_submit(
+    server, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(auth_mod, "resolve_identity", lambda: ATTACKER)
+    squatter = _seed_keyed(server, ATTACKER)
+
+    monkeypatch.setattr(auth_mod, "resolve_identity", lambda: "research")
+    out = _seed_keyed(server, "research")
+
+    assert out["absorbed"] is False
+    assert out["task_id"] != squatter["task_id"]
+    assert len(list(tmp_path.glob("*.yml"))) == 2
+
+
+def test_cannot_absorb_under_a_spoofed_source(server, monkeypatch):
+    monkeypatch.setattr(auth_mod, "resolve_identity", lambda: "research")
+    _seed_keyed(server, "research")
+
+    monkeypatch.setattr(auth_mod, "resolve_identity", lambda: ATTACKER)
+    out = _seed_keyed(server, "research")
+
+    assert out["ok"] is False
+    assert "does not match the authenticated identity" in out["error"]
