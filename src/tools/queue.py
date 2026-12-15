@@ -256,6 +256,11 @@ DEDUPE_RECENT_MAX = 5
 # queue files without .locks/, so this is the only guard against reverting its write.
 _DEDUPE_WRITE_ATTEMPTS = 3
 _PRIORITY_RANK = {"normal": 0, "high": 1, "urgent": 2}
+# An absorb never loosens approval: a repeat whose risk_level ranks above the open task's, or
+# that asks for approval the task was not submitted with, is not absorbed. The dispatcher
+# decides approval once, on the submitted record, so text folded into an approved task would
+# reach its agent without the approval the repeat asked for.
+_RISK_RANK = {"low": 0, "medium": 1, "high": 2}
 
 # context_refs validation: enforce absolute paths (must start with '/').
 # Trust model: we do not restrict to a specific prefix allowlist — consumers
@@ -675,6 +680,19 @@ def _file_identity(path: str) -> tuple[int, int, int] | None:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+def _posture_covers(task: dict, risk_level: str, requires_approval: bool) -> bool:
+    """Whether the open task's approval posture is at least as strict as the repeat's.
+
+    An unreadable risk_level on the record covers nothing, so a malformed record never
+    absorbs a submit it can't be shown to cover.
+    """
+    task_risk = task.get("risk_level")
+    task_rank = _RISK_RANK.get(task_risk, -1) if isinstance(task_risk, str) else -1
+    if _RISK_RANK[risk_level] > task_rank:
+        return False
+    return not requires_approval or task.get("requires_approval") is True
+
+
 def _absorb(
     queue_dir: str,
     task_id: str,
@@ -685,14 +703,18 @@ def _absorb(
     summary: str,
     description: str,
     priority: str,
+    risk_level: str,
+    requires_approval: bool,
 ) -> dict | None:
     """
     Fold a repeat submit into open task task_id. The result dict, or None when the task
     no longer qualifies (claimed, finished or moved since the scan), so the caller tries
     the next candidate or creates a new task.
 
-    Writes no history entry and emits no event: an absorb changes no status, and a history
-    line per absorb would grow without bound on a task a poller resubmits every run.
+    Writes no history entry: an absorb changes no status, and a history line per absorb
+    would grow without bound on a task a poller resubmits every run. It emits task.amended
+    only when the absorb raises the priority, or is the first at a status past `submitted`
+    (text arriving after approval), so the routine repeats stay quiet.
     """
     with _task_lock(queue_dir, task_id):
         for _ in range(_DEDUPE_WRITE_ATTEMPTS):
@@ -718,8 +740,11 @@ def _absorb(
                         f"task_type {task.get('task_type')!r}, not {task_type!r}"
                     ),
                 }
+            if not _posture_covers(task, risk_level, requires_approval):
+                return None
 
             now = _now()
+            status = task.get("status")
             block = task.get("dedupe")
             if not isinstance(block, dict):
                 block = {}
@@ -730,16 +755,24 @@ def _absorb(
             recent.append(
                 {
                     "at": now,
+                    "status": status,
                     "summary": summary[:MAX_AMENDMENT_CHARS],
                     "description": (description or "")[:MAX_AMENDMENT_CHARS],
                 }
             )
+            # The last status an absorb announced. One event per status reached, not per
+            # absorb: bounded by the number of statuses, however often the poller runs. An
+            # absorb at `submitted` clears it, so a requeued task announces again.
+            announced = block.get("announced_status")
+            announce = status != "submitted" and announced != status
             task["dedupe"] = {
                 "key": dedupe_key,
                 "absorbed_count": count,
                 "last_absorbed_at": now,
                 "recent": recent[-DEDUPE_RECENT_MAX:],
             }
+            if status != "submitted":
+                task["dedupe"]["announced_status"] = status
 
             # Raised, never lowered. payload.description is left alone: the original
             # instruction is append-only, the same rule as amend_task.
@@ -749,7 +782,8 @@ def _absorb(
                 task["payload"] = payload
             old_priority = payload.get("priority")
             old_rank = _PRIORITY_RANK.get(old_priority, -1) if isinstance(old_priority, str) else -1
-            if _PRIORITY_RANK[priority] > old_rank:
+            raised = _PRIORITY_RANK[priority] > old_rank
+            if raised:
                 payload["priority"] = priority
 
             # Same file as when it was read, or read it again. Narrows, but cannot close,
@@ -758,12 +792,17 @@ def _absorb(
             if _file_identity(path) != seen:
                 continue
             _write_task_atomic(path, task)
+            if raised or announce:
+                events.emit(
+                    queue_dir, task, status, status, source_agent, action=events.ACTION_AMEND
+                )
             logger.info(
-                "task.absorbed id=%s key=%s count=%d status=%s",
+                "task.absorbed id=%s key=%s count=%d status=%s raised=%s",
                 task_id[:8],
                 dedupe_key,
                 count,
-                task.get("status"),
+                status,
+                raised,
             )
             return {"ok": True, "task_id": task_id, "absorbed": True, "absorbed_count": count}
 
@@ -784,6 +823,8 @@ def _absorb_into_open(
     summary: str,
     description: str,
     priority: str,
+    risk_level: str,
+    requires_approval: bool,
 ) -> dict | None:
     """Absorb into the oldest open task with this key, or None if there is none.
 
@@ -793,11 +834,12 @@ def _absorb_into_open(
     records: list[dict] = []
     _load_dir(queue_dir, LOCATION_QUEUE, records)
     candidates = [r for r in records if _dedupe_match(r, source_agent, target_agent, dedupe_key)]
-    epoch = datetime.min.replace(tzinfo=UTC)
-    candidates.sort(key=lambda t: t["created"] if isinstance(t.get("created"), datetime) else epoch)
+    candidates.sort(key=_created_sort_key)
     for candidate in candidates:
+        # The id comes from queue YAML and goes into _task_lock's path, so it gets the same
+        # UUID check every handler gives a caller's task_id.
         task_id = candidate.get("id")
-        if not isinstance(task_id, str):
+        if not _is_uuid(task_id):
             continue
         result = _absorb(
             queue_dir,
@@ -809,10 +851,31 @@ def _absorb_into_open(
             summary,
             description,
             priority,
+            risk_level,
+            requires_approval,
         )
         if result is not None:
             return result
     return None
+
+
+def _created_sort_key(task: dict) -> datetime:
+    # A naive and an aware datetime can't be compared, so one hand-written naive `created`
+    # would make every later submit with the key raise. A naive value is read as UTC.
+    created = task.get("created")
+    if not isinstance(created, datetime):
+        return datetime.min.replace(tzinfo=UTC)
+    return created if created.tzinfo is not None else created.replace(tzinfo=UTC)
+
+
+def _is_uuid(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
 
 
 def submit_task_handler(
@@ -994,6 +1057,8 @@ def submit_task_handler(
             summary,
             description,
             priority,
+            risk_level,
+            requires_approval,
         )
         if absorbed is not None:
             return absorbed

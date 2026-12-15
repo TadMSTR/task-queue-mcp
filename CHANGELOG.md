@@ -14,11 +14,14 @@ All notable changes to this project will be documented in this file.
   another. The existing task keeps its id, status, history and description; it gains a
   bounded `dedupe` block (`absorbed_count`, `last_absorbed_at`, the last 5 absorbed submits)
   and its priority is raised, never lowered. An `in-progress`, terminal or `routing-failed`
-  task never absorbs. The key matches only the submitter's own tasks, so one agent cannot
-  suppress another's. Refused on `notify`, `audit`, `ticket_audit` and `pre_audit`, and with
+  task never absorbs, and neither does a repeat with a stricter approval posture (a higher
+  `risk_level`, or `requires_approval` the task lacks). The key matches only tasks whose
+  `source_agent` is the submitter's, so one agent cannot suppress another's through this
+  server (a same-uid direct writer can; #1193 (id 1276)). Keys are lowercase. Refused on `notify`, `audit`, `ticket_audit` and `pre_audit`, and with
   `originating_task_id`. A per-key lock makes concurrent submits with one key leave one task.
   The response carries `absorbed` (and `absorbed_count` when true). No new status and no new
-  lifecycle event type.
+  lifecycle event type: an absorb that raises the priority, or is the first at a status past
+  `submitted`, emits `task.amended`.
 
 ### Fixed
 

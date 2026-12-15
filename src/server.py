@@ -143,18 +143,22 @@ def submit_task(
       the queue.
     handoff_seq: 0-2, required for task_type pre_audit and refused on every other type.
       0 is the first fixer session of a round; 1 and 2 are relays.
-    dedupe_key: optional, 1-128 of a-z 0-9 : . _ / - (first a letter or digit), e.g.
-      "dependabot:TadMSTR/<repo>". If a task you submitted to the same target_agent with
-      the same key is still unclaimed (submitted, approved, pending-approval or parked),
-      this submit is ABSORBED into it: no new task is written, the existing task's
-      `dedupe` block records it (absorbed_count, last_absorbed_at, the last 5 submits'
-      summary and description), its priority is raised to this submit's if higher and
-      never lowered, and its original description is unchanged. A key matches only your
-      own tasks, never another agent's. An in-progress, finished or routing-failed task
-      never absorbs; the submit creates a new task, which takes the later repeats. Refused
-      on notify, audit, ticket_audit and pre_audit, and with originating_task_id. An open
-      task with the key but a different task_type is an error. Write the description so a
-      newer submit adds nothing the task needs: absorbed text is kept for reference only.
+    dedupe_key: optional, 1-128 of a-z 0-9 : . _ / - (first a letter or digit). Lowercase
+      only: lowercase owner and repo names yourself, e.g. "dependabot:tadmstr/<repo>". If
+      a task you submitted to the same target_agent with the same key is still unclaimed
+      (submitted, approved, pending-approval or parked), this submit is ABSORBED into it:
+      no new task is written, the existing task's `dedupe` block records it
+      (absorbed_count, last_absorbed_at, the last 5 submits' summary and description), its
+      priority is raised to this submit's if higher and never lowered, and its original
+      description is unchanged. A key matches only tasks whose source_agent is yours (a
+      record written straight into the queue dir by a same-uid process can claim any
+      source_agent). An in-progress, finished or routing-failed task never absorbs, and
+      neither does a task when this submit's risk_level is higher than its, or this submit
+      sets requires_approval and the task did not; the submit then creates a new task,
+      which takes the later repeats. Refused on notify, audit, ticket_audit and pre_audit,
+      and with originating_task_id. An open task with the key but a different task_type is
+      an error. Write the description so a newer submit adds nothing the task needs:
+      absorbed text is kept for reference only.
     source_agent must be your own authenticated identity; you cannot file a task as
       another agent.
     Returns: {ok, task_id, filename} on success, plus auto_closed_task_id when a parent was

@@ -10,7 +10,8 @@ import os
 import sys
 import threading
 import time
-from datetime import datetime
+import uuid
+from datetime import UTC, datetime
 
 import pytest
 import yaml
@@ -125,6 +126,7 @@ def test_repeat_is_absorbed_into_an_unclaimed_task(tmp_path, status):
     assert block["recent"] == [
         {
             "at": block["last_absorbed_at"],
+            "status": status,
             "summary": "Dependabot sweep (run 2)",
             "description": "newer",
         }
@@ -563,7 +565,12 @@ def test_record_archived_between_scan_and_absorb_creates_a_new_task(tmp_path, mo
 
 @pytest.mark.parametrize(
     "field, value",
-    [("status", ["approved"]), ("status", {"a": 1}), ("priority", ["high"]), ("priority", {})],
+    [
+        ("status", ["approved"]),
+        ("status", {"a": 1}),
+        ("priority", ["high"]),
+        ("priority", {}),
+    ],
 )
 def test_malformed_keyed_record_does_not_block_later_submits(tmp_path, field, value):
     """A direct YAML writer can leave an unhashable value; one such record must not make
@@ -588,3 +595,198 @@ def test_malformed_keyed_record_does_not_block_later_submits(tmp_path, field, va
         # Still open; the unreadable priority is replaced by the submit's.
         assert again["absorbed"] is True
         assert on_disk(tmp_path, first["task_id"])["payload"]["priority"] == "high"
+
+
+def test_naive_created_beside_an_aware_one_does_not_block_later_submits(tmp_path):
+    """Two open records under one key, one with a timezone-naive `created`: sorting them
+    used to raise TypeError on every later submit with the key (audit F-04). A naive
+    value is read as UTC, so the older of the two still absorbs."""
+    first = submit(tmp_path)
+    path = task_files(tmp_path)[0]
+    data = yaml.safe_load(open(path))
+    data["created"] = datetime(2020, 1, 1)
+    assert data["created"].tzinfo is None
+    yaml.dump(data, open(path, "w"), sort_keys=False)
+    twin = dict(data, id=str(uuid.uuid4()), created=datetime(2021, 1, 1, tzinfo=UTC))
+    yaml.dump(twin, open(os.path.join(str(tmp_path), "twin.yml"), "w"), sort_keys=False)
+
+    for _ in range(2):
+        again = submit(tmp_path)
+        assert again["ok"] is True
+        assert again["task_id"] == first["task_id"]
+    assert on_disk(tmp_path, first["task_id"])["dedupe"]["absorbed_count"] == 2
+
+
+# ---------------------------------------------------------------------------
+# A planted record id never reaches a lock path (audit F-03)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_id", ["../escaped-probe", "ABSOLUTE", "not-a-uuid", 7])
+def test_non_uuid_record_id_is_skipped_and_never_locked(tmp_path, bad_id):
+    abs_probe = tmp_path.parent / f"{tmp_path.name}-abs-probe"
+    if bad_id == "ABSOLUTE":
+        bad_id = str(abs_probe)
+    first = submit(tmp_path)
+    path = task_files(tmp_path)[0]
+    data = yaml.safe_load(open(path))
+    data["id"] = bad_id
+    yaml.dump(data, open(path, "w"), sort_keys=False)
+
+    again = submit(tmp_path)
+
+    assert again["ok"] is True
+    assert again["absorbed"] is False
+    assert again["task_id"] != first["task_id"]
+    assert not (tmp_path / "escaped-probe.lock").exists()
+    assert not os.path.exists(f"{abs_probe}.lock")
+    assert not any("probe" in n for n in os.listdir(tmp_path / ".locks"))
+
+
+# ---------------------------------------------------------------------------
+# An absorb never loosens approval (audit F-01)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "repeat",
+    [
+        dict(requires_approval=True),
+        dict(risk_level="medium"),
+        dict(risk_level="high"),
+        dict(requires_approval=True, risk_level="high"),
+    ],
+)
+@pytest.mark.parametrize("status", sorted(DEDUPE_ABSORB_STATUSES))
+def test_stricter_repeat_is_not_absorbed(tmp_path, status, repeat):
+    first = submit(tmp_path)
+    if status != "submitted":
+        set_status(tmp_path, first["task_id"], status)
+    before = on_disk(tmp_path, first["task_id"])
+
+    second = submit(tmp_path, description="asks for approval", **repeat)
+
+    assert second["ok"] is True
+    assert second["absorbed"] is False
+    assert second["task_id"] != first["task_id"]
+    assert on_disk(tmp_path, first["task_id"]) == before
+    created = on_disk(tmp_path, second["task_id"])
+    assert created["status"] == "submitted"
+    assert created["requires_approval"] is repeat.get("requires_approval", False)
+    assert created["risk_level"] == repeat.get("risk_level", "low")
+
+
+def test_stricter_repeats_then_go_to_the_new_task(tmp_path):
+    first = submit(tmp_path)
+    set_status(tmp_path, first["task_id"], "approved")
+    strict = submit(tmp_path, requires_approval=True, risk_level="high")
+    assert strict["absorbed"] is False
+
+    again = submit(tmp_path, requires_approval=True, risk_level="high")
+    lenient = submit(tmp_path)
+
+    assert again["absorbed"] is True and again["task_id"] == strict["task_id"]
+    # A lenient repeat is covered by both; the oldest open one takes it.
+    assert lenient["absorbed"] is True and lenient["task_id"] == first["task_id"]
+
+
+@pytest.mark.parametrize(
+    "task_posture, repeat",
+    [
+        (dict(risk_level="high", requires_approval=True), dict()),
+        (dict(risk_level="high", requires_approval=True), dict(risk_level="high")),
+        (dict(risk_level="medium"), dict(risk_level="low")),
+        (dict(requires_approval=True), dict(requires_approval=True)),
+    ],
+)
+def test_same_or_looser_repeat_is_absorbed(tmp_path, task_posture, repeat):
+    first = submit(tmp_path, **task_posture)
+    set_status(tmp_path, first["task_id"], "approved")
+
+    second = submit(tmp_path, **repeat)
+
+    assert second["absorbed"] is True
+    assert second["task_id"] == first["task_id"]
+    data = on_disk(tmp_path, first["task_id"])
+    assert data["risk_level"] == task_posture.get("risk_level", "low")
+    assert data["requires_approval"] is task_posture.get("requires_approval", False)
+
+
+@pytest.mark.parametrize("risk", [None, "", ["low"], "extreme"])
+def test_unreadable_risk_level_on_the_record_absorbs_nothing(tmp_path, risk):
+    submit(tmp_path)
+    path = task_files(tmp_path)[0]
+    data = yaml.safe_load(open(path))
+    data["risk_level"] = risk
+    yaml.dump(data, open(path, "w"), sort_keys=False)
+
+    again = submit(tmp_path)
+
+    assert again["ok"] is True
+    assert again["absorbed"] is False
+
+
+# ---------------------------------------------------------------------------
+# What an absorb announces (audit F-02)
+# ---------------------------------------------------------------------------
+
+
+def _capture_events(monkeypatch) -> list[dict]:
+    calls: list[dict] = []
+
+    def fake(queue_dir, task, from_status, to_status, actor, **kw):
+        calls.append(
+            dict(id=task["id"], frm=from_status, to=to_status, actor=actor, action=kw.get("action"))
+        )
+
+    monkeypatch.setattr(queue_mod.events, "emit", fake)
+    return calls
+
+
+def test_priority_raise_emits_amended(tmp_path, monkeypatch):
+    first = submit(tmp_path)
+    set_status(tmp_path, first["task_id"], "pending-approval")
+    calls = _capture_events(monkeypatch)
+
+    submit(tmp_path, priority="urgent")
+
+    assert calls == [
+        dict(
+            id=first["task_id"],
+            frm="pending-approval",
+            to="pending-approval",
+            actor="repo-watch",
+            action=queue_mod.events.ACTION_AMEND,
+        )
+    ]
+    event = queue_mod.events.event_for("pending-approval", "pending-approval", calls[0]["action"])
+    assert event == "task.amended"
+
+
+def test_first_absorb_past_submitted_is_announced_once_per_status(tmp_path, monkeypatch):
+    first = submit(tmp_path)
+    calls = _capture_events(monkeypatch)
+
+    submit(tmp_path)  # submitted: routine, quiet
+    assert calls == []
+
+    set_status(tmp_path, first["task_id"], "approved")
+    submit(tmp_path)
+    submit(tmp_path)
+    assert [c["to"] for c in calls] == ["approved"]
+
+    set_status(tmp_path, first["task_id"], "parked")
+    submit(tmp_path)
+    submit(tmp_path)
+    assert [c["to"] for c in calls] == ["approved", "parked"]
+
+    # Requeued: an absorb at submitted clears the mark, so approval announces again.
+    set_status(tmp_path, first["task_id"], "submitted")
+    submit(tmp_path)
+    set_status(tmp_path, first["task_id"], "approved")
+    submit(tmp_path)
+    assert [c["to"] for c in calls] == ["approved", "parked", "approved"]
+
+    recent = on_disk(tmp_path, first["task_id"])["dedupe"]["recent"]
+    statuses = [r["status"] for r in recent]
+    assert statuses == ["approved", "parked", "parked", "submitted", "approved"]
