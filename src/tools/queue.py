@@ -261,8 +261,9 @@ _PRIORITY_RANK = {"normal": 0, "high": 1, "urgent": 2}
 # The dispatcher decides approval once, on the submitted record, so text folded into an
 # approved task would reach its agent without the approval the repeat asked for.
 _RISK_RANK = {"low": 0, "medium": 1, "high": 2}
-# The statuses at which a repeat asking for approval may still be absorbed: Ted has not
-# decided yet, so the decision he makes covers the repeat's text too.
+# The statuses at which a repeat asking for approval may still be absorbed: no approval has
+# been given yet, so none is reused for the repeat. The approval notice and the operator panel
+# don't show absorbed text, so the decision still to come does not review it either.
 _AWAITING_APPROVAL = frozenset({"submitted", "pending-approval"})
 
 # context_refs validation: enforce absolute paths (must start with '/').
@@ -690,7 +691,9 @@ def _posture_covers(task: dict, risk_level: str, requires_approval: bool) -> boo
     absorbs a submit it can't be shown to cover. A repeat that asks for approval is
     covered only by a task that asked for it too and is still waiting on that decision:
     an approval already given (`approved`, or `parked`, which may have been) was for the
-    first text, not the repeat's.
+    first text, not the repeat's. The decision still to come doesn't review the repeat's
+    text either (no approval surface shows `dedupe.recent`), which is why absorbed text is
+    reference only.
     """
     task_risk = task.get("risk_level")
     task_rank = _RISK_RANK.get(task_risk, -1) if isinstance(task_risk, str) else -1
@@ -826,7 +829,18 @@ def _absorb(
                     queue_dir, task, status, status, source_agent, action=events.ACTION_AMEND
                 )
                 if announce and written is not None:
-                    _mark_announced(path, task_id, status, now)
+                    # The absorb is on disk and its event is out. A mark that fails costs a
+                    # repeated event at worst, so it must not turn the absorb into an error
+                    # the caller retries (audit R3-02).
+                    try:
+                        _mark_announced(path, task_id, status, now)
+                    except Exception as exc:
+                        logger.warning(
+                            "task.absorb_mark_skipped id=%s status=%s: %s",
+                            task_id[:8],
+                            status,
+                            type(exc).__name__,
+                        )
             logger.info(
                 "task.absorbed id=%s key=%s count=%d status=%s raised=%s",
                 task_id[:8],

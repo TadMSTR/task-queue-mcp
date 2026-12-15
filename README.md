@@ -93,7 +93,7 @@ submit_task(..., dedupe_key="dependabot:tadmstr/agent-bus")
 | the key is 1-128 of `a-z 0-9 : . _ / -`, first a letter or digit (stripped first) | it is compared verbatim; it never reaches a path (the lock file name is a hash) |
 | it matches only tasks with the same `source_agent` **and** `target_agent` | `source_agent` is bound to the bearer token, so one agent cannot suppress another's task by submitting its key first through this server. A record written straight into the queue dir by a process with the same uid can claim any `source_agent` (the same limit as `handoff_seq` above) |
 | the key is lowercase; lowercase owner and repo names before building it | it is compared verbatim, and GitHub names are unique case-insensitively, so lowercasing loses nothing |
-| a repeat whose `risk_level` ranks above the open task's, or that sets `requires_approval` when the task did not, or did but is already `approved` or `parked`, is not absorbed: it creates a new task. The open task stays open, so later repeats with the stricter posture go to the new task and repeats with the old posture still go to the old one | the dispatcher decides approval once, on the submitted record. Absorbing would put text that asked for approval in front of an agent without it. A `requires_approval` repeat is absorbed only at `submitted` or `pending-approval`, where the approval still to come covers its text |
+| a repeat whose `risk_level` ranks above the open task's, or that sets `requires_approval` when the task did not, or did but is already `approved` or `parked`, is not absorbed: it creates a new task. The open task stays open, so later repeats with the stricter posture go to the new task and repeats with the old posture still go to the old one | the dispatcher decides approval once, on the submitted record. Absorbing would put text that asked for approval in front of an agent without it. A `requires_approval` repeat is absorbed only at `submitted` or `pending-approval`, before any approval has been given. The approval still to come does not review its text: the dispatcher's approval notice and the operator panel don't show `dedupe.recent`, and only the first absorb at `pending-approval` emits an event. The approval covers the original description, nothing more |
 | only `submitted`, `approved`, `pending-approval` and `parked` tasks absorb | nobody has started them. An `in-progress` task never absorbs: its agent may already have read the state, so the submit creates a new task, and that one takes the later repeats. Terminal and `routing-failed` tasks never absorb, nor do archived or dead-lettered records |
 | refused on `notify`, `audit`, `ticket_audit` and `pre_audit` | a merge would corrupt their lifecycle: finished on write, one audit round, one handoff file |
 | refused with `originating_task_id` | an absorbed submit writes no task, so the parent's auto-close would never run |
@@ -115,7 +115,11 @@ a failed emit is retried by the next absorb at that status; an absorb at `submit
 it), so a task waiting on Ted that turns urgent, or gains text after approval, shows on the
 bus while routine repeats stay quiet. Write the description so a newer submit adds nothing the task needs: tell the agent
 to look at the live state, not at a list frozen at submit time. Absorbed text is kept for
-reference only.
+reference only: no approval surface shows it, so an approval never covers it.
+
+If the mark write after the event fails (an I/O error), the absorb still returns
+`absorbed: true` and logs `task.absorb_mark_skipped`; the next absorb at that status
+announces again.
 
 A created task stores the key as a top-level `dedupe_key`. A per-key lock covers the scan and
 the absorb or create, so concurrent submits with one key leave one task. An absorb takes the

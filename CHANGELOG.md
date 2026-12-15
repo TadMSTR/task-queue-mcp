@@ -22,7 +22,9 @@ All notable changes to this project will be documented in this file.
   `originating_task_id`. A per-key lock makes concurrent submits with one key leave one task.
   The response carries `absorbed` (and `absorbed_count` when true). No new status and no new
   lifecycle event type: an absorb that raises the priority, or is the first at a status past
-  `submitted`, emits `task.amended`.
+  `submitted`, emits `task.amended`. Absorbed text is reference only: no approval surface
+  shows it, so an approval never covers it. A failed write of the announcement mark is logged
+  (`task.absorb_mark_skipped`) and the submit still reports the absorb.
 
 ### Fixed
 

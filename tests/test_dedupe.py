@@ -895,8 +895,41 @@ def test_mark_is_skipped_when_another_absorb_block_replaced_it(tmp_path, monkeyp
     assert "announced_status" not in on_disk(tmp_path, first["task_id"])["dedupe"]
 
 
-def test_mark_never_reverts_a_write_that_lands_while_it_is_made(tmp_path, monkeypatch):
-    """A write between the mark's read and its rename is kept, and the mark is dropped."""
+@pytest.mark.parametrize("failing", ["_file_identity", "_load_task_file", "_write_task_atomic"])
+def test_failed_mark_still_reports_the_absorb(tmp_path, monkeypatch, failing):
+    """Audit R3-02: the absorb and its event are done when the mark runs. An I/O error in
+    the mark must not make the submit fail, or the caller's retry absorbs a second time."""
+    first = submit(tmp_path)
+    set_status(tmp_path, first["task_id"], "approved")
+    armed = []
+    real = getattr(queue_mod, failing)
+
+    def fake(queue_dir, task, from_status, to_status, actor, **kw):
+        armed.append(True)
+        return "event.json"
+
+    def fail_once_armed(*a, **k):
+        if armed:
+            armed.clear()
+            raise OSError(28, "No space left on device")
+        return real(*a, **k)
+
+    monkeypatch.setattr(queue_mod.events, "emit", fake)
+    monkeypatch.setattr(queue_mod, failing, fail_once_armed)
+
+    result = submit(tmp_path)
+
+    assert result["ok"] is True
+    assert result["absorbed"] is True
+    assert result["absorbed_count"] == 1
+    data = on_disk(tmp_path, first["task_id"])
+    assert data["dedupe"]["absorbed_count"] == 1
+    assert "announced_status" not in data["dedupe"]
+
+
+def test_mark_never_reverts_a_write_between_its_read_and_its_check(tmp_path, monkeypatch):
+    """A write between the mark's read and its identity check is kept, and the mark is
+    dropped. A write between the check and the rename is #1719 (id 1802)'s residual."""
     first = submit(tmp_path)
     set_status(tmp_path, first["task_id"], "approved")
     armed = []
