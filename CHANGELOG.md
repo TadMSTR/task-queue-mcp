@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-15
+
+### Added
+
+- **`fixcheck` task type** (fixcheck-lane-2026-12 p2, #1716 (id 1799)). A repo's code-review
+  fix check: the nightly sweep keeps one per repo, and task-dispatcher 1.7.0 launches developer
+  on it only when the repo's verdict file reads READY. Refused unless `source_agent` is
+  `code-review-sweep`, `target_agent` is `developer`, `dedupe_key` is `fixcheck:<repo>` (or
+  `fixcheck:<repo>:<n>`, n 2-99, for a successor after the amendment cap), `build_name` is
+  `fixcheck-<repo>` for the same repo, `risk_level` is `low` and `requires_approval` is false.
+  Each refusal names the field. `FIXCHECK_SOURCE`, `FIXCHECK_TARGET`, `FIXCHECK_REPO_PATTERN`
+  and `FIXCHECK_KEY_SEQ_MAX` are plain literals that task-dispatcher's vocabulary test compares
+  with its own copies.
+
 ## [0.17.0] - 2026-12-15
 
 ### Added

@@ -34,7 +34,7 @@ submit_task(
     source_agent="research",
     target_agent="deploy-agent",  # agent name or "auto" for dispatcher routing
     # build | deploy | fix | research | review | audit | notify | docs |
-    # ticket_audit | ticket_audit_complete | pre_audit
+    # ticket_audit | ticket_audit_complete | pre_audit | fixcheck
     task_type="build",
     summary="Deploy qmd update",
     description="Apply the qmd stack update from build plan...",
@@ -74,6 +74,21 @@ A build agent queues a `pre_audit` task to itself when a build finishes, and the
 | `requires_approval` is false | an approval gate on a self-addressed fixer is a stall |
 
 `handoff_seq` is refused on every other type. `source_agent` is bound to the caller's bearer token, so the first rule means an agent cannot queue a fixer for another agent. That binding holds against mistakes and prompt injection, not against a process running as the same uid that reads another agent's token: every agent except steward runs as one uid. The dispatcher re-checks every rule, because a queue file can be written without going through this server.
+
+#### `fixcheck`: a repo's code-review fix check (since v0.18.0)
+
+The nightly code-review sweep (host-forge/scripts `code-review-ledger.py`) keeps one `fixcheck` task per repo while fixed findings wait for their re-review. The dispatcher holds the task in `submitted` and launches developer on it only when the repo's verdict file reads READY ([task-dispatcher README](https://github.com/TadMSTR/task-dispatcher#fixcheck-tasks)). Because a non-agent identity can have it auto-launched, the server refuses a `fixcheck` task unless all of these hold:
+
+| Rule | Why |
+|---|---|
+| `source_agent` is `code-review-sweep` | only the sweep writes the verdict the launch depends on |
+| `target_agent` is `developer` | the session closes the fixed tickets |
+| `dedupe_key` is `fixcheck:<repo>`, or `fixcheck:<repo>:<n>` with `n` 2-99; `<repo>` matches `[a-z0-9][a-z0-9-]{0,99}` | one open task per repo; a successor (after the first reached 10 amendments) takes its own number so the full task can't absorb it |
+| `build_name` is `fixcheck-<repo>`, the same `<repo>` | the dispatcher builds the verdict file paths from it |
+| `risk_level` is `low` and `requires_approval` is false | one posture per key, so a repeat never forks a second task; READY is the approval |
+| no `originating_task_id` | already refused with any `dedupe_key` |
+
+The dispatcher checks every rule again before it launches. Ted can still start a held `fixcheck` by hand. The same-uid limit as `pre_audit` applies.
 
 #### `dedupe_key`: absorb a repeat submit into the open task (since v0.17.0)
 
@@ -637,7 +652,7 @@ This covers `source_agent` on `submit_task` too, which is an identity claim and 
 
 ## Task File Schema
 
-Tasks are YAML files in `~/.claude/task-queue/`, named `YYYYMMDD-HHMMSS-<uuid-prefix>.yml`. Two optional top-level fields were added in v0.14.0: `build_name` and `audit_round` (see `submit_task`). A third, `handoff_seq`, was added in v0.16.0 and appears only on `pre_audit` tasks. v0.17.0 added `dedupe_key` and the `dedupe` block (see `submit_task`). Records without them are unchanged. All writes are atomic (write to `.tmp`, then `os.rename()`). Per-task file locks via `fcntl.flock` (`.locks/`) prevent races between concurrent MCP calls. The dispatcher writes queue files directly and does not take them, so a dispatcher write can still race a write from this server. An absorb narrows that window by checking that the file is unchanged before it writes, and re-reading it if not.
+Tasks are YAML files in `~/.claude/task-queue/`, named `YYYYMMDD-HHMMSS-<uuid-prefix>.yml`. Two optional top-level fields were added in v0.14.0: `build_name` and `audit_round` (see `submit_task`). A third, `handoff_seq`, was added in v0.16.0 and appears only on `pre_audit` tasks. v0.17.0 added `dedupe_key` and the `dedupe` block (see `submit_task`). v0.18.0 added the `fixcheck` task type, with no new fields. Records without them are unchanged. All writes are atomic (write to `.tmp`, then `os.rename()`). Per-task file locks via `fcntl.flock` (`.locks/`) prevent races between concurrent MCP calls. The dispatcher writes queue files directly and does not take them, so a dispatcher write can still race a write from this server. An absorb narrows that window by checking that the file is unchanged before it writes, and re-reading it if not.
 
 For the full schema and lifecycle documentation, see the [homelab-agent component doc](https://github.com/TadMSTR/homelab-agent/blob/main/docs/components/agent/task-queue-mcp.md).
 
