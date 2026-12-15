@@ -696,7 +696,6 @@ def test_stricter_repeats_then_go_to_the_new_task(tmp_path):
         (dict(risk_level="high", requires_approval=True), dict()),
         (dict(risk_level="high", requires_approval=True), dict(risk_level="high")),
         (dict(risk_level="medium"), dict(risk_level="low")),
-        (dict(requires_approval=True), dict(requires_approval=True)),
     ],
 )
 def test_same_or_looser_repeat_is_absorbed(tmp_path, task_posture, repeat):
@@ -710,6 +709,47 @@ def test_same_or_looser_repeat_is_absorbed(tmp_path, task_posture, repeat):
     data = on_disk(tmp_path, first["task_id"])
     assert data["risk_level"] == task_posture.get("risk_level", "low")
     assert data["requires_approval"] is task_posture.get("requires_approval", False)
+
+
+@pytest.mark.parametrize("status", ["approved", "parked"])
+def test_approval_request_is_not_absorbed_once_approved(tmp_path, status):
+    """Audit R2-01: the approval given to the first text does not cover the repeat's."""
+    first = submit(tmp_path, requires_approval=True, risk_level="high")
+    set_status(tmp_path, first["task_id"], status)
+    before = on_disk(tmp_path, first["task_id"])
+
+    second = submit(tmp_path, requires_approval=True, risk_level="high", description="new batch")
+
+    assert second["ok"] is True
+    assert second["absorbed"] is False
+    assert second["task_id"] != first["task_id"]
+    assert on_disk(tmp_path, first["task_id"]) == before
+    created = on_disk(tmp_path, second["task_id"])
+    assert created["status"] == "submitted"
+    assert created["requires_approval"] is True
+
+
+@pytest.mark.parametrize("status", ["submitted", "pending-approval"])
+def test_approval_request_is_absorbed_while_approval_is_pending(tmp_path, status):
+    first = submit(tmp_path, requires_approval=True)
+    if status != "submitted":
+        set_status(tmp_path, first["task_id"], status)
+
+    second = submit(tmp_path, requires_approval=True, description="new batch")
+
+    assert second["absorbed"] is True
+    assert second["task_id"] == first["task_id"]
+    assert on_disk(tmp_path, first["task_id"])["requires_approval"] is True
+
+
+def test_approved_task_still_takes_repeats_that_ask_for_no_approval(tmp_path):
+    first = submit(tmp_path, requires_approval=True)
+    set_status(tmp_path, first["task_id"], "approved")
+
+    second = submit(tmp_path)
+
+    assert second["absorbed"] is True
+    assert second["task_id"] == first["task_id"]
 
 
 @pytest.mark.parametrize("risk", [None, "", ["low"], "extreme"])
@@ -738,6 +778,7 @@ def _capture_events(monkeypatch) -> list[dict]:
         calls.append(
             dict(id=task["id"], frm=from_status, to=to_status, actor=actor, action=kw.get("action"))
         )
+        return "event.json"
 
     monkeypatch.setattr(queue_mod.events, "emit", fake)
     return calls
@@ -790,6 +831,97 @@ def test_first_absorb_past_submitted_is_announced_once_per_status(tmp_path, monk
     recent = on_disk(tmp_path, first["task_id"])["dedupe"]["recent"]
     statuses = [r["status"] for r in recent]
     assert statuses == ["approved", "parked", "parked", "submitted", "approved"]
+
+
+def test_failed_announcement_is_retried_by_the_next_absorb(tmp_path, monkeypatch):
+    """Audit R2-02: emit returns None on failure; the mark must not be on disk then."""
+    first = submit(tmp_path)
+    set_status(tmp_path, first["task_id"], "approved")
+    calls: list[str] = []
+    results = iter([None, "event.json"])
+
+    def fake(queue_dir, task, from_status, to_status, actor, **kw):
+        calls.append(to_status)
+        return next(results)
+
+    monkeypatch.setattr(queue_mod.events, "emit", fake)
+
+    submit(tmp_path)  # the event is not written
+    assert "announced_status" not in on_disk(tmp_path, first["task_id"])["dedupe"]
+    submit(tmp_path)  # announced again, and this time it lands
+    submit(tmp_path)  # quiet
+    assert calls == ["approved", "approved"]
+    assert on_disk(tmp_path, first["task_id"])["dedupe"]["announced_status"] == "approved"
+
+
+def test_mark_is_skipped_when_the_record_changed_after_the_absorb(tmp_path, monkeypatch):
+    """A status written between the absorb and its mark (the dispatcher takes no lock)
+    leaves the mark off, so the new status is announced by the next absorb."""
+    first = submit(tmp_path)
+    set_status(tmp_path, first["task_id"], "approved")
+    calls: list[str] = []
+
+    def fake(queue_dir, task, from_status, to_status, actor, **kw):
+        calls.append(to_status)
+        if len(calls) == 1:
+            set_status(tmp_path, first["task_id"], "parked")
+        return "event.json"
+
+    monkeypatch.setattr(queue_mod.events, "emit", fake)
+
+    submit(tmp_path)
+    data = on_disk(tmp_path, first["task_id"])
+    assert data["status"] == "parked"
+    assert "announced_status" not in data["dedupe"]
+    submit(tmp_path)
+    assert calls == ["approved", "parked"]
+
+
+def test_mark_is_skipped_when_another_absorb_block_replaced_it(tmp_path, monkeypatch):
+    first = submit(tmp_path)
+    set_status(tmp_path, first["task_id"], "approved")
+
+    def fake(queue_dir, task, from_status, to_status, actor, **kw):
+        path = task_files(tmp_path)[0]
+        data = yaml.safe_load(open(path))
+        data["dedupe"]["last_absorbed_at"] = "2020-01-01T00:00:00+00:00"
+        yaml.dump(data, open(path, "w"), sort_keys=False)
+        return "event.json"
+
+    monkeypatch.setattr(queue_mod.events, "emit", fake)
+
+    submit(tmp_path)
+
+    assert "announced_status" not in on_disk(tmp_path, first["task_id"])["dedupe"]
+
+
+def test_mark_never_reverts_a_write_that_lands_while_it_is_made(tmp_path, monkeypatch):
+    """A write between the mark's read and its rename is kept, and the mark is dropped."""
+    first = submit(tmp_path)
+    set_status(tmp_path, first["task_id"], "approved")
+    armed = []
+    real_load = queue_mod._load_task_file
+
+    def fake(queue_dir, task, from_status, to_status, actor, **kw):
+        armed.append(True)
+        return "event.json"
+
+    def load_then_write(path):
+        data = real_load(path)
+        if armed:
+            armed.clear()
+            other = dict(data, note="written by another process")
+            yaml.dump(other, open(path, "w"), sort_keys=False)
+        return data
+
+    monkeypatch.setattr(queue_mod.events, "emit", fake)
+    monkeypatch.setattr(queue_mod, "_load_task_file", load_then_write)
+
+    submit(tmp_path)
+
+    data = on_disk(tmp_path, first["task_id"])
+    assert data["note"] == "written by another process"
+    assert "announced_status" not in data["dedupe"]
 
 
 @pytest.mark.parametrize("value", ["false", "yes", 1, [True]])

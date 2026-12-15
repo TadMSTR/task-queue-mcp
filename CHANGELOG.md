@@ -15,7 +15,7 @@ All notable changes to this project will be documented in this file.
   bounded `dedupe` block (`absorbed_count`, `last_absorbed_at`, the last 5 absorbed submits)
   and its priority is raised, never lowered. An `in-progress`, terminal or `routing-failed`
   task never absorbs, and neither does a repeat with a stricter approval posture (a higher
-  `risk_level`, or `requires_approval` the task lacks). The key matches only tasks whose
+  `risk_level`, or `requires_approval` the task lacks or has already been approved on). The key matches only tasks whose
   `source_agent` is the submitter's, so one agent cannot suppress another's through this
   server (a same-uid direct writer can; #1193 (id 1276)). Keys are lowercase. Refused on `notify`, `audit`, `ticket_audit` and `pre_audit`, and with
   `originating_task_id`. A per-key lock makes concurrent submits with one key leave one task.

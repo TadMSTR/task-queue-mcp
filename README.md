@@ -93,7 +93,7 @@ submit_task(..., dedupe_key="dependabot:tadmstr/agent-bus")
 | the key is 1-128 of `a-z 0-9 : . _ / -`, first a letter or digit (stripped first) | it is compared verbatim; it never reaches a path (the lock file name is a hash) |
 | it matches only tasks with the same `source_agent` **and** `target_agent` | `source_agent` is bound to the bearer token, so one agent cannot suppress another's task by submitting its key first through this server. A record written straight into the queue dir by a process with the same uid can claim any `source_agent` (the same limit as `handoff_seq` above) |
 | the key is lowercase; lowercase owner and repo names before building it | it is compared verbatim, and GitHub names are unique case-insensitively, so lowercasing loses nothing |
-| a repeat whose `risk_level` ranks above the open task's, or that sets `requires_approval` when the task did not, is not absorbed: it creates a new task, which takes the later repeats | the dispatcher decides approval once, on the submitted record. Absorbing would put text that asked for approval in front of an agent without it |
+| a repeat whose `risk_level` ranks above the open task's, or that sets `requires_approval` when the task did not, or did but is already `approved` or `parked`, is not absorbed: it creates a new task. The open task stays open, so later repeats with the stricter posture go to the new task and repeats with the old posture still go to the old one | the dispatcher decides approval once, on the submitted record. Absorbing would put text that asked for approval in front of an agent without it. A `requires_approval` repeat is absorbed only at `submitted` or `pending-approval`, where the approval still to come covers its text |
 | only `submitted`, `approved`, `pending-approval` and `parked` tasks absorb | nobody has started them. An `in-progress` task never absorbs: its agent may already have read the state, so the submit creates a new task, and that one takes the later repeats. Terminal and `routing-failed` tasks never absorb, nor do archived or dead-lettered records |
 | refused on `notify`, `audit`, `ticket_audit` and `pre_audit` | a merge would corrupt their lifecycle: finished on write, one audit round, one handoff file |
 | refused with `originating_task_id` | an absorbed submit writes no task, so the parent's auto-close would never run |
@@ -110,7 +110,8 @@ An absorb leaves the task's status, history, summary and `payload.description` u
 
 It writes no history entry, and logs `task.absorbed` at info level. It emits `task.amended`
 only when it raises the priority, or is the first absorb at a status past `submitted`
-(`announced_status` records the last one announced, and an absorb at `submitted` clears
+(`announced_status` records the last one announced, written only once the event is out, so
+a failed emit is retried by the next absorb at that status; an absorb at `submitted` clears
 it), so a task waiting on Ted that turns urgent, or gains text after approval, shows on the
 bus while routine repeats stay quiet. Write the description so a newer submit adds nothing the task needs: tell the agent
 to look at the live state, not at a list frozen at submit time. Absorbed text is kept for

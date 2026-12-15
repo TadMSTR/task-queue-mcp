@@ -257,10 +257,13 @@ DEDUPE_RECENT_MAX = 5
 _DEDUPE_WRITE_ATTEMPTS = 3
 _PRIORITY_RANK = {"normal": 0, "high": 1, "urgent": 2}
 # An absorb never loosens approval: a repeat whose risk_level ranks above the open task's, or
-# that asks for approval the task was not submitted with, is not absorbed. The dispatcher
-# decides approval once, on the submitted record, so text folded into an approved task would
-# reach its agent without the approval the repeat asked for.
+# that asks for approval the task was not submitted with or has already had, is not absorbed.
+# The dispatcher decides approval once, on the submitted record, so text folded into an
+# approved task would reach its agent without the approval the repeat asked for.
 _RISK_RANK = {"low": 0, "medium": 1, "high": 2}
+# The statuses at which a repeat asking for approval may still be absorbed: Ted has not
+# decided yet, so the decision he makes covers the repeat's text too.
+_AWAITING_APPROVAL = frozenset({"submitted", "pending-approval"})
 
 # context_refs validation: enforce absolute paths (must start with '/').
 # Trust model: we do not restrict to a specific prefix allowlist — consumers
@@ -684,13 +687,37 @@ def _posture_covers(task: dict, risk_level: str, requires_approval: bool) -> boo
     """Whether the open task's approval posture is at least as strict as the repeat's.
 
     An unreadable risk_level on the record covers nothing, so a malformed record never
-    absorbs a submit it can't be shown to cover.
+    absorbs a submit it can't be shown to cover. A repeat that asks for approval is
+    covered only by a task that asked for it too and is still waiting on that decision:
+    an approval already given (`approved`, or `parked`, which may have been) was for the
+    first text, not the repeat's.
     """
     task_risk = task.get("risk_level")
     task_rank = _RISK_RANK.get(task_risk, -1) if isinstance(task_risk, str) else -1
     if _RISK_RANK[risk_level] > task_rank:
         return False
-    return not requires_approval or task.get("requires_approval") is True
+    if not requires_approval:
+        return True
+    return task.get("requires_approval") is True and task.get("status") in _AWAITING_APPROVAL
+
+
+def _mark_announced(path: str, task_id: str, status: str, absorbed_at: str) -> None:
+    """Record that the absorb at absorbed_at announced status. Caller holds _task_lock.
+
+    Skipped if the record changed since that absorb wrote it. The next absorb at the same
+    status then announces again: a repeated event at worst, never a missing one.
+    """
+    seen = _file_identity(path)
+    task = _load_task_file(path)
+    if task is None or task.get("id") != task_id or task.get("status") != status:
+        return
+    block = task.get("dedupe")
+    if not isinstance(block, dict) or block.get("last_absorbed_at") != absorbed_at:
+        return
+    block["announced_status"] = status
+    if _file_identity(path) != seen:
+        return
+    _write_task_atomic(path, task)
 
 
 def _absorb(
@@ -771,7 +798,9 @@ def _absorb(
                 "last_absorbed_at": now,
                 "recent": recent[-DEDUPE_RECENT_MAX:],
             }
-            if status != "submitted":
+            # A new mark goes on only after its event is out (_mark_announced): written first,
+            # one failed emit would silence this status for good.
+            if status != "submitted" and not announce:
                 task["dedupe"]["announced_status"] = status
 
             # Raised, never lowered. payload.description is left alone: the original
@@ -793,9 +822,11 @@ def _absorb(
                 continue
             _write_task_atomic(path, task)
             if raised or announce:
-                events.emit(
+                written = events.emit(
                     queue_dir, task, status, status, source_agent, action=events.ACTION_AMEND
                 )
+                if announce and written is not None:
+                    _mark_announced(path, task_id, status, now)
             logger.info(
                 "task.absorbed id=%s key=%s count=%d status=%s raised=%s",
                 task_id[:8],

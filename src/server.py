@@ -154,11 +154,14 @@ def submit_task(
       record written straight into the queue dir by a same-uid process can claim any
       source_agent). An in-progress, finished or routing-failed task never absorbs, and
       neither does a task when this submit's risk_level is higher than its, or this submit
-      sets requires_approval and the task did not; the submit then creates a new task,
-      which takes the later repeats. Refused on notify, audit, ticket_audit and pre_audit,
-      and with originating_task_id. An open task with the key but a different task_type is
-      an error. Write the description so a newer submit adds nothing the task needs:
-      absorbed text is kept for reference only.
+      sets requires_approval and the task did not, or did but is already approved or
+      parked. An in-progress task is no longer open, so the submit creates a new task that
+      takes the later repeats. A stricter submit also creates a new task, but the looser
+      one stays open: later repeats with the stricter posture go to the new task, and
+      repeats with the old posture still go to the old one. Refused on notify, audit,
+      ticket_audit and pre_audit, and with originating_task_id. An open task with the key
+      but a different task_type is an error. Write the description so a newer submit adds
+      nothing the task needs: absorbed text is kept for reference only.
     source_agent must be your own authenticated identity; you cannot file a task as
       another agent.
     Returns: {ok, task_id, filename} on success, plus auto_closed_task_id when a parent was
