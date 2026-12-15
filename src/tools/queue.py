@@ -655,11 +655,15 @@ def _dedupe_lock(queue_dir: str, source_agent: str, target_agent: str, dedupe_ke
 
 
 def _dedupe_match(task: dict, source_agent: str, target_agent: str, dedupe_key: str) -> bool:
+    # The record is YAML any direct writer can produce. A list-valued status is unhashable,
+    # and one such record must not make every later submit with its key raise.
+    status = task.get("status")
     return (
         task.get("dedupe_key") == dedupe_key
         and task.get("source_agent") == source_agent
         and task.get("target_agent") == target_agent
-        and task.get("status") in DEDUPE_ABSORB_STATUSES
+        and isinstance(status, str)
+        and status in DEDUPE_ABSORB_STATUSES
     )
 
 
@@ -744,7 +748,8 @@ def _absorb(
                 payload = {}
                 task["payload"] = payload
             old_priority = payload.get("priority")
-            if _PRIORITY_RANK[priority] > _PRIORITY_RANK.get(old_priority, -1):
+            old_rank = _PRIORITY_RANK.get(old_priority, -1) if isinstance(old_priority, str) else -1
+            if _PRIORITY_RANK[priority] > old_rank:
                 payload["priority"] = priority
 
             # Same file as when it was read, or read it again. Narrows, but cannot close,

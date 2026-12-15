@@ -559,3 +559,32 @@ def test_record_archived_between_scan_and_absorb_creates_a_new_task(tmp_path, mo
     assert second["task_id"] != first["task_id"]
     archived = yaml.safe_load(open(glob.glob(str(archive / "*.yml"))[0]))
     assert "dedupe" not in archived
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [("status", ["approved"]), ("status", {"a": 1}), ("priority", ["high"]), ("priority", {})],
+)
+def test_malformed_keyed_record_does_not_block_later_submits(tmp_path, field, value):
+    """A direct YAML writer can leave an unhashable value; one such record must not make
+    every later submit with its key raise."""
+    first = submit(tmp_path)
+    path = task_files(tmp_path)[0]
+    data = yaml.safe_load(open(path))
+    if field == "status":
+        data["status"] = value
+    else:
+        data["payload"]["priority"] = value
+    yaml.dump(data, open(path, "w"), sort_keys=False)
+
+    again = submit(tmp_path, priority="high")
+
+    assert again["ok"] is True
+    if field == "status":
+        # Not an open status, so not a match: a new task.
+        assert again["absorbed"] is False
+        assert again["task_id"] != first["task_id"]
+    else:
+        # Still open; the unreadable priority is replaced by the submit's.
+        assert again["absorbed"] is True
+        assert on_disk(tmp_path, first["task_id"])["payload"]["priority"] == "high"
