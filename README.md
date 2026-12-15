@@ -87,6 +87,7 @@ The nightly code-review sweep (host-forge/scripts `code-review-ledger.py`) keeps
 | `build_name` is `fixcheck-<repo>`, the same `<repo>` | the dispatcher builds the verdict file paths from it |
 | `risk_level` is `low` and `requires_approval` is false | one posture per key, so a repeat never forks a second task; READY is the approval |
 | no `originating_task_id` | already refused with any `dedupe_key` |
+| `workflow_mode` is `semi-auto` (the default) | the launched session passes its task's mode to every task it submits; the sweep must not be able to make those headless |
 
 The dispatcher checks every rule again before it launches. Ted can still start a held `fixcheck` by hand. The same-uid limit as `pre_audit` applies.
 

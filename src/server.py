@@ -115,7 +115,8 @@ def submit_task(
                ticket_audit | ticket_audit_complete | pre_audit | fixcheck
       `fixcheck` is a repo's code-review fix check. Only code-review-sweep may submit it,
       to developer, with dedupe_key "fixcheck:<repo>" (or "fixcheck:<repo>:<n>", n 2-99,
-      for a successor), build_name "fixcheck-<repo>", risk_level low and no approval.
+      for a successor), build_name "fixcheck-<repo>", risk_level low, no approval and
+      workflow_mode semi-auto.
       The dispatcher holds it until the repo's verdict file reads READY, then launches it.
       `pre_audit` is a build's fixer task (shared-build-fixer). It must be addressed to
       yourself (target_agent == your identity), you must be a build agent (developer,

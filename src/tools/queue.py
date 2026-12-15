@@ -250,6 +250,10 @@ FIXCHECK_REPO_PATTERN = "[a-z0-9][a-z0-9-]{0,99}"
 # A successor task, after the first reached MAX_AMENDMENTS, takes the key
 # `fixcheck:<repo>:<n>`, 2 <= n <= this, so the full task can't absorb it.
 FIXCHECK_KEY_SEQ_MAX = 99
+# The launched developer session hands its task's mode to every task it submits
+# (FORGE_WORKFLOW_MODE). A fixcheck is the one launch a non-agent identity triggers, so it
+# can't choose that mode: `auto` here would make the session's children headless.
+FIXCHECK_WORKFLOW_MODE = "semi-auto"
 _FIXCHECK_KEY_RE = re.compile(rf"fixcheck:({FIXCHECK_REPO_PATTERN})(?::([1-9][0-9]{{0,1}}))?")
 
 # dedupe_key: a repeat submit from the same source to the same target with the same key is
@@ -608,6 +612,7 @@ def _fixcheck_error(
     risk_level: str,
     requires_approval: bool,
     originating_task_id: str | None,
+    workflow_mode: str,
 ) -> str | None:
     """Why a `fixcheck` task is refused, or None. dedupe_key has been stripped, not checked."""
     if source_agent != FIXCHECK_SOURCE:
@@ -640,6 +645,11 @@ def _fixcheck_error(
         )
     if originating_task_id is not None:
         return "fixcheck must not carry originating_task_id"
+    if workflow_mode != FIXCHECK_WORKFLOW_MODE:
+        return (
+            f"fixcheck workflow_mode must be {FIXCHECK_WORKFLOW_MODE!r}, not {workflow_mode!r}: "
+            "the launched session passes it to every task it submits"
+        )
     return None
 
 
@@ -1131,6 +1141,7 @@ def submit_task_handler(
             risk_level,
             requires_approval,
             originating_task_id,
+            workflow_mode,
         )
         if err:
             return {"ok": False, "error": err}

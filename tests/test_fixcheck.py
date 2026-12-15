@@ -79,6 +79,7 @@ def test_accepted_submit_writes_the_keyed_task(tmp_path):
     assert task["dedupe_key"] == "fixcheck:scoped-mcp"
     assert task["status"] == "submitted"
     assert task["requires_approval"] is False
+    assert task["workflow_mode"] == "semi-auto"
 
 
 def test_successor_key_is_accepted(tmp_path):
@@ -133,6 +134,8 @@ def test_key_is_stripped_before_the_check(tmp_path):
         ({"risk_level": "medium"}, "risk_level"),
         ({"risk_level": "high"}, "risk_level"),
         ({"requires_approval": True}, "requires_approval"),
+        ({"workflow_mode": "auto"}, "workflow_mode"),
+        ({"workflow_mode": "manual-then-auto"}, "workflow_mode"),
         (
             {"originating_task_id": "5c496d77-8418-4e32-8cc8-20104a2c3a61"},
             "originating_task_id",

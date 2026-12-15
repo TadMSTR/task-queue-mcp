@@ -13,7 +13,8 @@ All notable changes to this project will be documented in this file.
   on it only when the repo's verdict file reads READY. Refused unless `source_agent` is
   `code-review-sweep`, `target_agent` is `developer`, `dedupe_key` is `fixcheck:<repo>` (or
   `fixcheck:<repo>:<n>`, n 2-99, for a successor after the amendment cap), `build_name` is
-  `fixcheck-<repo>` for the same repo, `risk_level` is `low` and `requires_approval` is false.
+  `fixcheck-<repo>` for the same repo, `risk_level` is `low`, `requires_approval` is false and
+  `workflow_mode` is `semi-auto` (the launched session hands its mode to every task it submits).
   Each refusal names the field. `FIXCHECK_SOURCE`, `FIXCHECK_TARGET`, `FIXCHECK_REPO_PATTERN`
   and `FIXCHECK_KEY_SEQ_MAX` are plain literals that task-dispatcher's vocabulary test compares
   with its own copies.
