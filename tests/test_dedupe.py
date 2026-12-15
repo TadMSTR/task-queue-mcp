@@ -790,3 +790,19 @@ def test_first_absorb_past_submitted_is_announced_once_per_status(tmp_path, monk
     recent = on_disk(tmp_path, first["task_id"])["dedupe"]["recent"]
     statuses = [r["status"] for r in recent]
     assert statuses == ["approved", "parked", "parked", "submitted", "approved"]
+
+
+@pytest.mark.parametrize("value", ["false", "yes", 1, [True]])
+def test_only_a_real_true_on_the_record_covers_an_approval_request(tmp_path, value):
+    """A hand-written requires_approval that is truthy but not True covers nothing: a
+    bool() reading would let "false" absorb a repeat that asks for approval."""
+    first = submit(tmp_path)
+    path = task_files(tmp_path)[0]
+    data = yaml.safe_load(open(path))
+    data["requires_approval"] = value
+    yaml.dump(data, open(path, "w"), sort_keys=False)
+
+    again = submit(tmp_path, requires_approval=True)
+
+    assert again["absorbed"] is False
+    assert again["task_id"] != first["task_id"]
