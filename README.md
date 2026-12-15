@@ -48,6 +48,7 @@ submit_task(
     build_name=None,  # optional: the build this task belongs to ([A-Za-z0-9_-], ≤128)
     audit_round=None,  # optional, 1-20, audit / ticket_audit / pre_audit (a return inherits it)
     handoff_seq=None,  # 0-2, pre_audit only (and required there)
+    dedupe_key=None,  # optional: absorb a repeat into your open task with this key (v0.17.0)
 )
 # → {"ok": true, "task_id": "<uuid>", "filename": "<timestamp>-<slug>.yml"}
 ```
@@ -73,6 +74,46 @@ A build agent queues a `pre_audit` task to itself when a build finishes, and the
 | `requires_approval` is false | an approval gate on a self-addressed fixer is a stall |
 
 `handoff_seq` is refused on every other type. `source_agent` is bound to the caller's bearer token, so the first rule means an agent cannot queue a fixer for another agent. That binding holds against mistakes and prompt injection, not against a process running as the same uid that reads another agent's token: every agent except steward runs as one uid. The dispatcher re-checks every rule, because a queue file can be written without going through this server.
+
+#### `dedupe_key`: absorb a repeat submit into the open task (since v0.17.0)
+
+A producer that resubmits the same work on every run, such as a poller that queues one
+Dependabot sweep per repo, passes a `dedupe_key`. When a task **you** submitted to the
+**same** `target_agent` with the **same** key is still unclaimed, the new submit is absorbed
+into it instead of creating a second task:
+
+```python
+submit_task(..., dedupe_key="dependabot:tadmstr/agent-bus")
+# first:  {"ok": true, "task_id": "<uuid>", "filename": "...", "absorbed": false}
+# repeat: {"ok": true, "task_id": "<same uuid>", "absorbed": true, "absorbed_count": 1}
+```
+
+| Rule | Why |
+|---|---|
+| the key is 1-128 of `a-z 0-9 : . _ / -`, first a letter or digit (stripped first) | it is compared verbatim; it never reaches a path (the lock file name is a hash) |
+| it matches only tasks with the same `source_agent` **and** `target_agent` | `source_agent` is bound to the bearer token, so one agent cannot suppress another's task by submitting its key first |
+| only `submitted`, `approved`, `pending-approval` and `parked` tasks absorb | nobody has started them. An `in-progress` task never absorbs: its agent may already have read the state, so the submit creates a new task, and that one takes the later repeats. Terminal and `routing-failed` tasks never absorb, nor do archived or dead-lettered records |
+| refused on `notify`, `audit`, `ticket_audit` and `pre_audit` | a merge would corrupt their lifecycle: finished on write, one audit round, one handoff file |
+| refused with `originating_task_id` | an absorbed submit writes no task, so the parent's auto-close would never run |
+| an open task with the key but a different `task_type` is an error | one key names one kind of work |
+
+An absorb leaves the task's status, history, summary and `payload.description` unchanged
+(the original instruction is append-only, as with `amend_task`). It writes:
+
+- a `dedupe` block: `key`, `absorbed_count`, `last_absorbed_at`, and `recent`, the last 5
+  absorbed submits as `{at, summary, description}`, each text capped at 4096 characters,
+  so a task that waits a year doesn't grow without bound;
+- `payload.priority`, raised to the submit's priority when that is higher, never lowered.
+
+It writes no history entry and emits no lifecycle event, and logs `task.absorbed` at info
+level. Write the description so a newer submit adds nothing the task needs: tell the agent
+to look at the live state, not at a list frozen at submit time. Absorbed text is kept for
+reference only.
+
+A created task stores the key as a top-level `dedupe_key`. A per-key lock covers the scan and
+the absorb or create, so concurrent submits with one key leave one task. An absorb takes the
+task's own lock, re-reads the record and re-checks its status, so a claim that lands first
+wins and the submit creates a new task.
 
 #### `notify` is self-terminal
 
@@ -585,7 +626,7 @@ This covers `source_agent` on `submit_task` too, which is an identity claim and 
 
 ## Task File Schema
 
-Tasks are YAML files in `~/.claude/task-queue/`, named `YYYYMMDD-HHMMSS-<uuid-prefix>.yml`. Two optional top-level fields were added in v0.14.0: `build_name` and `audit_round` (see `submit_task`). A third, `handoff_seq`, was added in v0.16.0 and appears only on `pre_audit` tasks. Records without them are unchanged. All writes are atomic (write to `.tmp`, then `os.rename()`). Per-task file locks via `fcntl.flock` prevent races between concurrent MCP calls and the dispatcher.
+Tasks are YAML files in `~/.claude/task-queue/`, named `YYYYMMDD-HHMMSS-<uuid-prefix>.yml`. Two optional top-level fields were added in v0.14.0: `build_name` and `audit_round` (see `submit_task`). A third, `handoff_seq`, was added in v0.16.0 and appears only on `pre_audit` tasks. v0.17.0 added `dedupe_key` and the `dedupe` block (see `submit_task`). Records without them are unchanged. All writes are atomic (write to `.tmp`, then `os.rename()`). Per-task file locks via `fcntl.flock` (`.locks/`) prevent races between concurrent MCP calls. The dispatcher writes queue files directly and does not take them, so a dispatcher write can still race a write from this server. An absorb narrows that window by checking that the file is unchanged before it writes, and re-reading it if not.
 
 For the full schema and lifecycle documentation, see the [homelab-agent component doc](https://github.com/TadMSTR/homelab-agent/blob/main/docs/components/agent/task-queue-mcp.md).
 
