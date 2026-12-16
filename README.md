@@ -106,41 +106,86 @@ submit_task(..., dedupe_key="dependabot:tadmstr/agent-bus")
 
 | Rule | Why |
 |---|---|
-| the key is 1-128 of `a-z 0-9 : . _ / -`, first a letter or digit (stripped first) | it is compared verbatim; it never reaches a path (the lock file name is a hash) |
-| it matches only tasks with the same `source_agent` **and** `target_agent` | `source_agent` is bound to the bearer token, so one agent cannot suppress another's task by submitting its key first through this server. A record written straight into the queue dir by a process with the same uid can claim any `source_agent` (the same limit as `handoff_seq` above) |
-| the key is lowercase; lowercase owner and repo names before building it | it is compared verbatim, and GitHub names are unique case-insensitively, so lowercasing loses nothing |
-| a repeat whose `risk_level` ranks above the open task's, or that sets `requires_approval` when the task did not, or did but is already `approved` or `parked`, is not absorbed: it creates a new task. The open task stays open, so later repeats with the stricter posture go to the new task and repeats with the old posture still go to the old one | the dispatcher decides approval once, on the submitted record. Absorbing would put text that asked for approval in front of an agent without it. A `requires_approval` repeat is absorbed only at `submitted` or `pending-approval`, before any approval has been given. The approval still to come does not review its text: the dispatcher's approval notice and the operator panel don't show `dedupe.recent`, and at `pending-approval` only the first absorb, or one that raises the priority, emits an event (at `submitted`, only a priority raise). The approval covers the original description, nothing more |
-| only `submitted`, `approved`, `pending-approval` and `parked` tasks absorb | nobody has started them. An `in-progress` task never absorbs: its agent may already have read the state, so the submit creates a new task, and that one takes the later repeats. Terminal and `routing-failed` tasks never absorb, nor do archived or dead-lettered records |
-| refused on `notify`, `audit`, `ticket_audit` and `pre_audit` | a merge would corrupt their lifecycle: finished on write, one audit round, one handoff file |
-| refused with `originating_task_id` | an absorbed submit writes no task, so the parent's auto-close would never run |
-| an open task with the key but a different `task_type` is an error | one key names one kind of work |
+| The key is 1-128 of `a-z 0-9 : . _ / -`, first a letter or digit, after stripping whitespace | It is compared verbatim and never reaches a path (the lock file name is a hash) |
+| The key is lowercase: lowercase owner and repo names before building it | GitHub names are unique case-insensitively, so lowercasing loses nothing |
+| A key matches only tasks with the same `source_agent` **and** `target_agent` | One agent can't suppress another's task by submitting its key first. See [the same-uid limit](#the-same-uid-limit) below |
+| Only `submitted`, `approved`, `pending-approval` and `parked` tasks absorb | Nobody has started them |
+| An `in-progress` task never absorbs: the submit creates a new task, which takes the later repeats | Its agent may already have read the state |
+| Terminal and `routing-failed` tasks never absorb, nor do archived or dead-lettered records | They are finished, or belong to the dispatcher's retry and requeue paths |
+| A repeat with a stricter approval posture than the open task is not absorbed: it creates a new task | Absorbing would skip the approval the repeat asked for. See [Approval posture](#approval-posture) |
+| Refused on `notify`, `audit`, `ticket_audit` and `pre_audit` | A merge would corrupt their lifecycle: finished on write, one audit round, one handoff file |
+| Refused with `originating_task_id` | An absorbed submit writes no task, so the parent's auto-close would never run |
+| An open task with the key but a different `task_type` is an error | One key names one kind of work |
 
-An absorb leaves the task's status, history, summary and `payload.description` unchanged
-(the original instruction is append-only, as with `amend_task`). It writes:
+##### Approval posture
 
-- a `dedupe` block: `key`, `absorbed_count`, `last_absorbed_at`, `recent`, the last 5
-  absorbed submits as `{at, status, summary, description}` (`status` is the task's status
-  when that text arrived), each text capped at 4096 characters, so a task that waits a year
-  doesn't grow without bound, and `announced_status` (below);
+The dispatcher decides approval once, on the submitted record. Absorbing a repeat that asks for
+more would put text that asked for approval in front of an agent without it. So a repeat is
+**not** absorbed when any of these holds:
+
+- its `risk_level` ranks above the open task's;
+- it sets `requires_approval` and the task did not;
+- it sets `requires_approval`, the task did too, but the task is already `approved` or
+  `parked`. A `requires_approval` repeat is absorbed only at `submitted` or
+  `pending-approval`, before any approval has been given.
+
+The stricter repeat creates a new task, and the open task stays open. Later repeats with the
+stricter posture go to the new task; repeats with the old posture still go to the old one.
+
+Even at `pending-approval`, the approval still to come does not review the absorbed text: the
+dispatcher's approval notice and the operator panel don't show `dedupe.recent`. The approval
+covers the original description, nothing more.
+
+##### What an absorb writes
+
+An absorb leaves the task's status, history, summary and `payload.description` unchanged (the
+original instruction is append-only, as with `amend_task`). It writes:
+
+- a `dedupe` block:
+  - `key`;
+  - `absorbed_count`;
+  - `last_absorbed_at`;
+  - `recent`: the last 5 absorbed submits as `{at, status, summary, description}`. `status` is
+    the task's status when that text arrived. Each text is capped at 4096 characters, so a
+    task that waits a year doesn't grow without bound;
+  - `announced_status` (see [Events](#events));
 - `payload.priority`, raised to the submit's priority when that is higher, never lowered.
 
-It writes no history entry, and logs `task.absorbed` at info level. It emits `task.amended`
-only when it raises the priority, or is the first absorb at a status past `submitted`
-(`announced_status` records the last one announced, written only once the event is out, so
-a failed emit is retried by the next absorb at that status; an absorb at `submitted` clears
-it), so a task waiting on Ted that turns urgent, or gains text after approval, shows on the
-bus while routine repeats stay quiet. Write the description so a newer submit adds nothing the task needs: tell the agent
-to look at the live state, not at a list frozen at submit time. Absorbed text is kept for
-reference only: no approval surface shows it, so an approval never covers it.
+A created task stores the key as a top-level `dedupe_key`.
 
-If the mark write after the event fails (an I/O error), the absorb still returns
-`absorbed: true` and logs `task.absorb_mark_skipped`; the next absorb at that status
-announces again.
+**Absorbed text is kept for reference only.** No approval surface shows it, so an approval
+never covers it. Write the description so a newer submit adds nothing the task needs: tell the
+agent to look at the live state, not at a list frozen at submit time.
 
-A created task stores the key as a top-level `dedupe_key`. A per-key lock covers the scan and
-the absorb or create, so concurrent submits with one key leave one task. An absorb takes the
-task's own lock, re-reads the record and re-checks its status, so a claim that lands first
-wins and the submit creates a new task.
+##### Events
+
+An absorb writes no history entry and logs `task.absorbed` at info level. It emits
+`task.amended` only when:
+
+- it raises the priority; or
+- it is the first absorb at a status past `submitted`.
+
+So a task waiting on Ted that turns urgent, or gains text after approval, shows on the bus,
+while routine repeats stay quiet. In practice, at `submitted` only a priority raise emits; at
+`pending-approval`, the first absorb or one that raises the priority.
+
+`announced_status` records the last status announced. It is written only once the event is
+out, so a failed emit is retried by the next absorb at that status. An absorb at `submitted`
+clears it. If the write of that mark fails (an I/O error), the absorb still returns
+`absorbed: true` and logs `task.absorb_mark_skipped`; the next absorb at that status announces
+again.
+
+##### Locking
+
+A per-key lock covers the scan and the absorb or create, so concurrent submits with one key
+leave one task. An absorb then takes the task's own lock, re-reads the record and re-checks its
+status, so a claim that lands first wins and the submit creates a new task.
+
+##### The same-uid limit
+
+`source_agent` is bound to the bearer token, so through this server one agent can't claim
+another's key. A record written straight into the queue directory by a process with the same
+uid can claim any `source_agent`: the same limit as `handoff_seq` above.
 
 #### `notify` is self-terminal
 
