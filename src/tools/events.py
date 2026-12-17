@@ -141,6 +141,23 @@ def _short(value: object) -> object:
     return value
 
 
+def _outcome_fields(outcome: object) -> dict:
+    """A return's audit_outcome as flat metadata. The hold reason stays off the bus.
+
+    operator_hold is security-written free text, so the event says only whether there is
+    one; the reason is on the task, and the dispatcher's notice quotes it.
+    """
+    if not isinstance(outcome, dict):
+        return {}
+    count = outcome.get("finding_count")
+    severity = outcome.get("severity_max")
+    return {
+        "finding_count": count if isinstance(count, int) and not isinstance(count, bool) else None,
+        "severity_max": severity if isinstance(severity, str) else None,
+        "operator_hold": outcome.get("operator_hold") is not None,
+    }
+
+
 def build_metadata(
     task: dict,
     from_status: str | None,
@@ -164,6 +181,7 @@ def build_metadata(
         "build_name": task.get("build_name"),
         "audit_round": task.get("audit_round"),
         "handoff_seq": task.get("handoff_seq"),
+        **_outcome_fields(task.get("audit_outcome")),
         "schema": SCHEMA_VERSION,
     }
     return {k: _short(v) for k, v in fields.items() if v is not None}

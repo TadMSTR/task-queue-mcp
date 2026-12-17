@@ -108,6 +108,7 @@ def submit_task(
     audit_round: int | None = None,
     handoff_seq: int | None = None,
     dedupe_key: str | None = None,
+    audit_outcome: dict | None = None,
 ) -> dict:
     """
     Submit a new task to the queue.
@@ -167,6 +168,13 @@ def submit_task(
       ticket_audit and pre_audit, and with originating_task_id. An open task with the key
       but a different task_type is an error. Write the description so a newer submit adds
       nothing the task needs: absorbed text is kept for reference only.
+    audit_outcome: optional, security only. On an audit's return (task_type build, with
+      originating_task_id naming an `audit` task): {"finding_count": int 0-10000,
+      "severity_max": critical|high|medium|low|info|none, "operator_hold": null or 1-200
+      printable characters, the reason Ted is needed}. Unknown keys are refused. The
+      dispatcher reads it to start the build agent on the return, or to hold the return
+      for Ted (operator_hold set, or at the round ceiling with a medium+ finding). Any
+      other identity, task type or parent is refused.
     source_agent must be your own authenticated identity; you cannot file a task as
       another agent.
     Returns: {ok, task_id, filename} on success, plus auto_closed_task_id when a parent was
@@ -199,6 +207,7 @@ def submit_task(
         audit_round=audit_round,
         handoff_seq=handoff_seq,
         dedupe_key=dedupe_key,
+        audit_outcome=audit_outcome,
     )
 
 

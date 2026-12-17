@@ -49,6 +49,7 @@ submit_task(
     audit_round=None,  # optional, 1-20, audit / ticket_audit / pre_audit (a return inherits it)
     handoff_seq=None,  # 0-2, pre_audit only (and required there)
     dedupe_key=None,  # optional: absorb a repeat into your open task with this key (v0.17.0)
+    audit_outcome=None,  # security only, on an audit's return: see below (v0.19.0)
 )
 # → {"ok": true, "task_id": "<uuid>", "filename": "<timestamp>-<slug>.yml"}
 ```
@@ -58,6 +59,28 @@ submit_task(
 #### A return inherits `audit_round` (since v0.15.0)
 
 A security return is `task_type: build`, so it can't carry `audit_round` itself. Instead it inherits one: when `originating_task_id` names an `audit` or `ticket_audit` task with a valid `audit_round`, the new task has the same `build_name`, and the new task is that audit's return, the round is copied onto the new task. "Return" is the shape the auto-close checks: the new task's source is the audit's target and its target is the audit's source, and it is not itself an `audit`/`ticket_audit` task. So a forward task that cites the audit (a deploy task to sysadmin, say), or a round-N+1 audit request that leaves out its round, inherits nothing. The value comes from the stored parent, never from the caller, and `audit_round` passed on a non-audit type is still refused. A return with no `build_name` never inherits, and an `audit`/`ticket_audit` task that passes its own round keeps it. The parent is looked up in the queue and the archive. If it is missing, malformed, or the lookup fails, the task is created without the field. The lifecycle events for the task carry the inherited round like any other.
+
+#### `audit_outcome`: the structured result on a security return (since v0.19.0)
+
+task-dispatcher reads this field to decide whether a security return starts the build agent
+without Ted or is held for him (build-loop-autostart-2026-12 p1). Before it, the same numbers
+lived only in the summary prose. It is a launch input, so the server accepts it only when all
+of these hold, and each refusal names the rule:
+
+| Rule | Why |
+|---|---|
+| `source_agent` is `security` (bound to the bearer token) | no other identity may decide a launch |
+| `task_type` is `build` | the return shape |
+| `originating_task_id` names an `audit` task (queue or archive) | it answers an audit |
+| exactly the keys `finding_count`, `severity_max`, `operator_hold` (the last optional); unknown keys are refused | a typo can't pass silently |
+| `finding_count` an integer 0-10000; `severity_max` one of `critical high medium low info none` | the dispatcher's ceiling test reads them |
+| `operator_hold` null, or 1-200 printable characters (no newlines or control characters) | the reason Ted is needed; it is quoted in a Matrix notice |
+
+The stored value always has all three keys (`operator_hold: null` when not sent). Lifecycle
+events carry `finding_count`, `severity_max` and `operator_hold` as a boolean; the hold reason
+itself stays off the bus. A direct writer of the queue directory can still put any value on a
+record (#1193 (id 1276)), so the dispatcher validates the field again and holds on anything
+malformed.
 
 #### `pre_audit`: a build's fixer task (since v0.16.0)
 
@@ -653,7 +676,7 @@ This covers `source_agent` on `submit_task` too, which is an identity claim and 
 
 ## Task File Schema
 
-Tasks are YAML files in `~/.claude/task-queue/`, named `YYYYMMDD-HHMMSS-<uuid-prefix>.yml`. Two optional top-level fields were added in v0.14.0: `build_name` and `audit_round` (see `submit_task`). A third, `handoff_seq`, was added in v0.16.0 and appears only on `pre_audit` tasks. v0.17.0 added `dedupe_key` and the `dedupe` block (see `submit_task`). v0.18.0 added the `fixcheck` task type, with no new fields. Records without them are unchanged. All writes are atomic (write to `.tmp`, then `os.rename()`). Per-task file locks via `fcntl.flock` (`.locks/`) prevent races between concurrent MCP calls. The dispatcher writes queue files directly and does not take them, so a dispatcher write can still race a write from this server. An absorb narrows that window by checking that the file is unchanged before it writes, and re-reading it if not.
+Tasks are YAML files in `~/.claude/task-queue/`, named `YYYYMMDD-HHMMSS-<uuid-prefix>.yml`. Two optional top-level fields were added in v0.14.0: `build_name` and `audit_round` (see `submit_task`). A third, `handoff_seq`, was added in v0.16.0 and appears only on `pre_audit` tasks. v0.17.0 added `dedupe_key` and the `dedupe` block (see `submit_task`). v0.18.0 added the `fixcheck` task type, with no new fields. v0.19.0 added `audit_outcome`, on security returns only. Records without them are unchanged. All writes are atomic (write to `.tmp`, then `os.rename()`). Per-task file locks via `fcntl.flock` (`.locks/`) prevent races between concurrent MCP calls. The dispatcher writes queue files directly and does not take them, so a dispatcher write can still race a write from this server. An absorb narrows that window by checking that the file is unchanged before it writes, and re-reading it if not.
 
 For the full schema and lifecycle documentation, see the [homelab-agent component doc](https://github.com/TadMSTR/homelab-agent/blob/main/docs/components/agent/task-queue-mcp.md).
 

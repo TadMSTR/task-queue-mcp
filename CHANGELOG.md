@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-17
+
+### Added
+
+- **`audit_outcome` on `submit_task`** (build-loop-autostart-2026-12 p1, #1736 (id 1819)). A
+  security return carries `{finding_count, severity_max, operator_hold}` as a structured field,
+  which task-dispatcher reads to start the build agent on the return or hold it for Ted.
+  Accepted only from `security`, on a `build` task whose `originating_task_id` names an
+  `audit` task; unknown keys, out-of-range counts, unknown severities and a hold reason that
+  is empty, over 200 characters or not printable are refused. Stored on the task, returned by
+  `get_task` / `list_tasks`, and carried in lifecycle event metadata (`finding_count`,
+  `severity_max`, and `operator_hold` as a boolean, so the reason text stays off the bus).
+  `AUDIT_OUTCOME_SOURCE`, `AUDIT_OUTCOME_SEVERITIES` and `OPERATOR_HOLD_MAX` are plain literals
+  for task-dispatcher's vocabulary test.
+
 ## [0.18.0] - 2026-12-15
 
 ### Added

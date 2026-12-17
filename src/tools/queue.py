@@ -256,6 +256,28 @@ FIXCHECK_KEY_SEQ_MAX = 99
 FIXCHECK_WORKFLOW_MODE = "semi-auto"
 _FIXCHECK_KEY_RE = re.compile(rf"fixcheck:({FIXCHECK_REPO_PATTERN})(?::([1-9][0-9]{{0,1}}))?")
 
+# `audit_outcome` is the structured result security attaches to an audit's return
+# (build-loop-autostart-2026-12 p1, #1736 (id 1819)). task-dispatcher reads it to decide
+# whether the return starts the build agent without Ted or is held for him, so it is a
+# launch input: only security may set it, only on a `build` return whose
+# originating_task_id names an `audit` task. Before this the same numbers lived only in
+# summary prose, which a reworded template breaks silently.
+#
+# SECURITY: the source check runs after `bind_actor`. The same-uid limit of pre_audit
+# applies (#1193 (id 1276)): a direct writer of the queue directory can put any field on a
+# record, which is why the dispatcher validates the field again and holds on anything
+# malformed. operator_hold is free text that reaches a Matrix message; it is bounded and
+# printable here and quoted and truncated there, and never reaches a launch prompt.
+#
+# task-dispatcher holds a copy of each of these three; its tests/test_task_queue_vocabulary.py
+# fetches this file from main and fails CI on a mismatch. Keep them plain literals.
+AUDIT_OUTCOME_SOURCE = "security"
+AUDIT_OUTCOME_SEVERITIES = ("critical", "high", "medium", "low", "info", "none")
+OPERATOR_HOLD_MAX = 200
+AUDIT_OUTCOME_KEYS = frozenset({"finding_count", "severity_max", "operator_hold"})
+# Far above any real report; bounds the value that lands in event metadata.
+FINDING_COUNT_MAX = 10000
+
 # dedupe_key: a repeat submit from the same source to the same target with the same key is
 # absorbed into the open, unclaimed task instead of creating another (repo-watch-2026-12 p1,
 # #1680 (id 1763)). A producer that resubmits on every run, like the repo-watch poller, then
@@ -653,6 +675,80 @@ def _fixcheck_error(
     return None
 
 
+def _audit_outcome_error(
+    outcome,
+    source_agent: str,
+    task_type: str,
+    originating_task_id: str | None,
+    queue_dir: str,
+) -> tuple[str | None, dict | None]:
+    """(why `audit_outcome` is refused, None) or (None, the normalised value to store).
+
+    Shape first, then who may send it, then the parent: the parent read is the only
+    filesystem access, so it runs last.
+    """
+    if not isinstance(outcome, dict):
+        return f"audit_outcome must be an object, not {type(outcome).__name__}", None
+    unknown = sorted(str(k) for k in outcome if k not in AUDIT_OUTCOME_KEYS)
+    if unknown:
+        return (
+            f"audit_outcome has unknown keys {unknown}; allowed: {sorted(AUDIT_OUTCOME_KEYS)}",
+            None,
+        )
+    count = outcome.get("finding_count")
+    if isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= FINDING_COUNT_MAX:
+        return (
+            f"audit_outcome.finding_count must be an integer from 0 to {FINDING_COUNT_MAX}, "
+            f"not {count!r}",
+            None,
+        )
+    severity = outcome.get("severity_max")
+    if not isinstance(severity, str) or severity not in AUDIT_OUTCOME_SEVERITIES:
+        return (
+            f"audit_outcome.severity_max must be one of {list(AUDIT_OUTCOME_SEVERITIES)}, "
+            f"not {severity!r}",
+            None,
+        )
+    hold = outcome.get("operator_hold")
+    if hold is not None and (
+        not isinstance(hold, str)
+        or not hold.strip()
+        or len(hold) > OPERATOR_HOLD_MAX
+        or not hold.isprintable()
+    ):
+        return (
+            f"audit_outcome.operator_hold must be null or 1-{OPERATOR_HOLD_MAX} printable "
+            f"characters (no newlines or control characters)",
+            None,
+        )
+    if source_agent != AUDIT_OUTCOME_SOURCE:
+        return (
+            f"audit_outcome may only be sent by {AUDIT_OUTCOME_SOURCE!r}, not {source_agent!r}: "
+            "the dispatcher reads it to decide whether a return starts an agent",
+            None,
+        )
+    if task_type != "build":
+        return f"audit_outcome is only valid on task_type 'build', not {task_type!r}", None
+    if originating_task_id is None:
+        return "audit_outcome requires originating_task_id naming the audit it answers", None
+    try:
+        parent = _find_task(queue_dir, originating_task_id, include_archived=True)
+    except Exception as exc:
+        logger.warning(
+            "audit_outcome parent read failed for %s (%s)",
+            originating_task_id[:8],
+            type(exc).__name__,
+        )
+        parent = None
+    if not isinstance(parent, dict) or parent.get("task_type") != "audit":
+        return (
+            f"audit_outcome requires originating_task_id to name an 'audit' task; "
+            f"{originating_task_id[:8]} is not one",
+            None,
+        )
+    return None, {"finding_count": count, "severity_max": severity, "operator_hold": hold}
+
+
 def _inherited_audit_round(
     queue_dir: str,
     originating_task_id: str,
@@ -1016,6 +1112,7 @@ def submit_task_handler(
     audit_round: int | None = None,
     handoff_seq: int | None = None,
     dedupe_key: str | None = None,
+    audit_outcome: dict | None = None,
 ) -> dict:
     if context_refs is None:
         context_refs = []
@@ -1149,6 +1246,12 @@ def submit_task_handler(
         err = _dedupe_key_error(dedupe_key, task_type, originating_task_id)
         if err:
             return {"ok": False, "error": err}
+    if audit_outcome is not None:
+        err, audit_outcome = _audit_outcome_error(
+            audit_outcome, source_agent, task_type, originating_task_id, queue_dir
+        )
+        if err:
+            return {"ok": False, "error": err}
 
     # A security return is task_type `build`, so it can never carry a round of its own. It
     # inherits one from the audit it answers. Read from the queue, never from the caller.
@@ -1174,6 +1277,7 @@ def submit_task_handler(
         build_name=build_name,
         audit_round=audit_round,
         handoff_seq=handoff_seq,
+        audit_outcome=audit_outcome,
     )
     if dedupe_key is None:
         return _create_task(**create)
@@ -1218,6 +1322,7 @@ def _create_task(
     build_name: str | None,
     audit_round: int | None,
     handoff_seq: int | None,
+    audit_outcome: dict | None = None,
     dedupe_key: str | None = None,
 ) -> dict:
     """Write a new task record. submit_task_handler has validated every argument."""
@@ -1306,6 +1411,8 @@ def _create_task(
         task["handoff_seq"] = handoff_seq
     if dedupe_key is not None:
         task["dedupe_key"] = dedupe_key
+    if audit_outcome is not None:
+        task["audit_outcome"] = audit_outcome
 
     _write_task_atomic(path, task)
 
