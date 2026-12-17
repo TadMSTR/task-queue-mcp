@@ -272,7 +272,7 @@ _FIXCHECK_KEY_RE = re.compile(rf"fixcheck:({FIXCHECK_REPO_PATTERN})(?::([1-9][0-
 # task-dispatcher holds a copy of each of these three; its tests/test_task_queue_vocabulary.py
 # fetches this file from main and fails CI on a mismatch. Keep them plain literals.
 AUDIT_OUTCOME_SOURCE = "security"
-AUDIT_OUTCOME_SEVERITIES = ("critical", "high", "medium", "low", "info", "none")
+AUDIT_OUTCOME_SEVERITIES = frozenset({"critical", "high", "medium", "low", "info", "none"})
 OPERATOR_HOLD_MAX = 200
 AUDIT_OUTCOME_KEYS = frozenset({"finding_count", "severity_max", "operator_hold"})
 # Far above any real report; bounds the value that lands in event metadata.
@@ -705,7 +705,7 @@ def _audit_outcome_error(
     severity = outcome.get("severity_max")
     if not isinstance(severity, str) or severity not in AUDIT_OUTCOME_SEVERITIES:
         return (
-            f"audit_outcome.severity_max must be one of {list(AUDIT_OUTCOME_SEVERITIES)}, "
+            f"audit_outcome.severity_max must be one of {sorted(AUDIT_OUTCOME_SEVERITIES)}, "
             f"not {severity!r}",
             None,
         )

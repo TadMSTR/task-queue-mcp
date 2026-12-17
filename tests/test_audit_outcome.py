@@ -135,7 +135,7 @@ def test_the_field_is_absent_when_not_sent(tmp_path):
     assert "audit_outcome" not in get_task_handler(r["task_id"], queue_dir=str(tmp_path))
 
 
-@pytest.mark.parametrize("severity", AUDIT_OUTCOME_SEVERITIES)
+@pytest.mark.parametrize("severity", sorted(AUDIT_OUTCOME_SEVERITIES))
 def test_every_severity_is_accepted(tmp_path, severity):
     parent = _audit(tmp_path)
     assert _return(tmp_path, parent, {"finding_count": 1, "severity_max": severity})["ok"]
