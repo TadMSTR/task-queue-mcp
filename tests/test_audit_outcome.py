@@ -221,6 +221,24 @@ def test_refused_when_the_parent_does_not_exist(tmp_path):
     assert not list(tmp_path.glob("*.yml"))
 
 
+def test_refused_when_the_parent_read_raises(tmp_path, monkeypatch):
+    """The parent read failing is a refusal, never a pass (fail closed)."""
+    import src.tools.queue as queue_mod
+
+    parent = _audit(tmp_path)
+    real = queue_mod._find_task
+
+    def boom(queue_dir, task_id, *a, **kw):
+        if task_id == parent:
+            raise OSError("unreadable")
+        return real(queue_dir, task_id, *a, **kw)
+
+    monkeypatch.setattr(queue_mod, "_find_task", boom)
+    r = _return(tmp_path, parent)
+    assert not r["ok"] and "name an 'audit' task" in r["error"]
+    _no_return_written(tmp_path, parent)
+
+
 # --- refusals: shape --------------------------------------------------------------------
 
 

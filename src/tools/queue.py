@@ -269,7 +269,7 @@ _FIXCHECK_KEY_RE = re.compile(rf"fixcheck:({FIXCHECK_REPO_PATTERN})(?::([1-9][0-
 # malformed. operator_hold is free text that reaches a Matrix message; it is bounded and
 # printable here and quoted and truncated there, and never reaches a launch prompt.
 #
-# task-dispatcher holds a copy of each of these three; its tests/test_task_queue_vocabulary.py
+# task-dispatcher holds a copy of each of these five; its tests/test_task_queue_vocabulary.py
 # fetches this file from main and fails CI on a mismatch. Keep them plain literals.
 AUDIT_OUTCOME_SOURCE = "security"
 AUDIT_OUTCOME_SEVERITIES = frozenset({"critical", "high", "medium", "low", "info", "none"})
