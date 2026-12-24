@@ -809,6 +809,21 @@ def test_the_ttl_warning_does_not_log_an_unbounded_value(tmp_path, caplog):
     assert len(record.getMessage()) < 300
 
 
+def test_the_ttl_warning_does_not_log_an_unbounded_id(tmp_path, caplog):
+    """The id in the warning is the record's own field, as unbounded as its ttl_days."""
+    _plant_ttl(tmp_path, "x")
+    path = next(tmp_path.glob("*.yml"))
+    data = yaml.safe_load(path.read_text())
+    data["id"] = "z" * 10_000
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+
+    with caplog.at_level("WARNING", logger="src.tools.queue"):
+        list_tasks_handler(queue_dir=str(tmp_path))
+
+    [record] = [r for r in caplog.records if "ttl_days" in r.getMessage()]
+    assert len(record.getMessage()) < 300
+
+
 def test_a_valid_ttl_still_ages_a_finished_record_out(tmp_path):
     """Control: the guard only spares unusable values, not every terminal record."""
     bad = _plant_ttl(tmp_path, 1)

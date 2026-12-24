@@ -1090,13 +1090,14 @@ def _past_ttl(task: dict, created: datetime, now: datetime) -> bool:
 
     A naive `created` (a hand-written timestamp with no zone) is read as UTC, as
     _created_sort_key does: compared with the aware `now` it would raise TypeError.
-    The logged value is the record's, so it is cut to a fixed length.
+    The logged id and value are the record's own, so both are cut to a fixed length.
     """
     ttl_days = task.get("ttl_days", 30)
+    task_ref = repr(task.get("id"))[:64]
     if isinstance(ttl_days, bool) or not isinstance(ttl_days, int) or ttl_days < 1:
         logger.warning(
             "unusable ttl_days on task %s: %s — listed as not expired",
-            task.get("id"),
+            task_ref,
             repr(ttl_days)[:64],
         )
         return False
@@ -1107,7 +1108,7 @@ def _past_ttl(task: dict, created: datetime, now: datetime) -> bool:
     except OverflowError:
         logger.warning(
             "ttl_days on task %s overflows the date range: %s — listed as not expired",
-            task.get("id"),
+            task_ref,
             repr(ttl_days)[:64],
         )
         return False
