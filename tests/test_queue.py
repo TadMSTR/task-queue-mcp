@@ -843,6 +843,59 @@ def test_an_unhashable_status_on_disk_does_not_break_the_listing(tmp_path, statu
     assert filtered == {healthy}
 
 
+def _plant_open_record(tmp_path, extra: str) -> tuple[str, object]:
+    """An open record with one raw YAML line appended, so non-string keys survive."""
+    task_id = make_task(tmp_path)["task_id"]
+    path = next(p for p in tmp_path.glob("*.yml") if task_id in p.read_text())
+    path.write_text(path.read_text() + extra + "\n")
+    return task_id, path
+
+
+@pytest.mark.parametrize("extra", ["1: x", "true: x", "null: x"])
+def test_a_non_string_key_on_disk_does_not_break_the_listing_or_a_write(tmp_path, extra):
+    """str.startswith on an int, bool or None key raised for the whole listing."""
+    healthy = make_task(tmp_path, summary="healthy")["task_id"]
+    bad, _ = _plant_open_record(tmp_path, extra)
+
+    listed = {t["id"] for t in list_tasks_handler(queue_dir=str(tmp_path))}
+    page = list_tasks_page_handler(queue_dir=str(tmp_path))
+    result = set_task_status_handler(bad, "approved", actor=OPERATOR_ACTOR, queue_dir=str(tmp_path))
+
+    assert listed == {healthy, bad}
+    assert page["count"] == 2
+    assert result["ok"] is True, result
+    assert get_task_handler(bad, queue_dir=str(tmp_path))["status"] == "approved"
+
+
+@pytest.mark.parametrize("parked_from", ["[approved]", "{a: 1}", "'" + "z" * 5000 + "'"])
+def test_an_unusable_parked_from_on_disk_is_refused_not_raised(tmp_path, parked_from):
+    """The locked restore looked a list or mapping up in a set and raised TypeError."""
+    task_id = make_task(tmp_path)["task_id"]
+    assert park_task_handler(task_id, actor=OPERATOR_ACTOR, queue_dir=str(tmp_path))["ok"]
+    path = next(tmp_path.glob("*.yml"))
+    data = yaml.safe_load(path.read_text())
+    data.pop("parked_from")
+    path.write_text(
+        yaml.dump(data, default_flow_style=False, sort_keys=False) + f"parked_from: {parked_from}\n"
+    )
+
+    result = unpark_task_handler(task_id, actor=OPERATOR_ACTOR, queue_dir=str(tmp_path))
+
+    assert result["ok"] is False
+    assert result["error"].startswith("Invalid status")
+    assert len(result["error"]) < 300
+    assert get_task_handler(task_id, queue_dir=str(tmp_path))["status"] == "parked"
+
+
+def test_an_unhashable_status_argument_is_refused_not_raised(tmp_path):
+    task_id = make_task(tmp_path)["task_id"]
+    result = set_task_status_handler(
+        task_id, ["approved"], actor=OPERATOR_ACTOR, queue_dir=str(tmp_path)
+    )
+    assert result["ok"] is False
+    assert result["error"].startswith("Invalid status")
+
+
 def test_a_valid_ttl_still_ages_a_finished_record_out(tmp_path):
     """Control: the guard only spares unusable values, not every terminal record."""
     bad = _plant_ttl(tmp_path, 1)

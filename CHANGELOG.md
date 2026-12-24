@@ -29,7 +29,11 @@ All notable changes to this project will be documented in this file.
   failing the listing. A naive `created` timestamp on such a record is read as UTC in the TTL
   check and the listing sort, where it used to raise `TypeError` the same way, and a record
   whose `status` is a list or mapping stays listed (it never ages out or matches a status
-  filter) instead of raising.
+  filter) instead of raising. A record with a non-string key (YAML reads `1:`, `true:` and
+  `null:` as int, bool and None) no longer makes every listing, and every write to it, raise
+  `AttributeError`. A list or mapping `parked_from`, or a non-string `status` argument, is
+  refused as an invalid status instead of raising `TypeError`, with the echoed value cut to
+  64 characters.
 
 ### Tests
 

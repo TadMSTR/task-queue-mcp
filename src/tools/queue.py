@@ -473,6 +473,13 @@ def _find_in(dirs: list[tuple[str, str]], task_id: str) -> dict | None:
     return None
 
 
+def _is_internal_key(key: object) -> bool:
+    # A hand-written record can carry a non-string key (YAML reads `1:`, `true:` and
+    # `null:` as int, bool and None). str.startswith on one raised AttributeError, so one
+    # such record failed every listing and every write to it. Only str keys are internal.
+    return isinstance(key, str) and key.startswith("_")
+
+
 def _public_task(task: dict) -> dict:
     """
     The caller-facing view of a loaded record: internal keys out, `queue_location` in.
@@ -481,7 +488,7 @@ def _public_task(task: dict) -> dict:
     naming them one at a time — the previous `k != "_path"` spelling would have leaked
     `_location` into every response the day it was added.
     """
-    public = {k: v for k, v in task.items() if not k.startswith("_")}
+    public = {k: v for k, v in task.items() if not _is_internal_key(k)}
     public[QUEUE_LOCATION_KEY] = task.get("_location", LOCATION_QUEUE)
     return public
 
@@ -510,7 +517,7 @@ def _write_task_atomic(path: str, data: dict) -> None:
     # hand the rest of the loaded dict straight here, so anything else the loader attaches
     # would be persisted into the YAML on the next transition — a load-time annotation
     # silently becoming a stored field.
-    write_data = {k: v for k, v in data.items() if not k.startswith("_")}
+    write_data = {k: v for k, v in data.items() if not _is_internal_key(k)}
     with open(tmp, "w") as f:
         yaml.dump(write_data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
     os.rename(tmp, path)
@@ -2056,10 +2063,12 @@ def set_task_status_handler(
                 "ok": False,
                 "error": "restore_parked_from and an explicit status are mutually exclusive",
             }
-    elif status not in VALID_STATUSES:
+    elif not isinstance(status, str) or status not in VALID_STATUSES:
         return {
             "ok": False,
-            "error": f"Invalid status: {status!r}. Must be one of: {sorted(VALID_STATUSES)}",
+            "error": (
+                f"Invalid status: {repr(status)[:64]}. Must be one of: {sorted(VALID_STATUSES)}"
+            ),
         }
 
     if not actor or not actor.strip():
@@ -2079,7 +2088,7 @@ def set_task_status_handler(
         if require_current is not None and current_status != require_current:
             return {
                 "ok": False,
-                "error": f"task is not {require_current} (status: {current_status!r})",
+                "error": f"task is not {require_current} (status: {repr(current_status)[:64]})",
             }
 
         if task.get("_location") == LOCATION_ARCHIVE:
@@ -2101,11 +2110,14 @@ def set_task_status_handler(
                         f"to unpark it. Valid statuses: {sorted(NON_TERMINAL_STATUSES)}"
                     ),
                 }
-            if status not in VALID_STATUSES:
+            # parked_from is read from disk: a list or mapping there is unhashable, and the
+            # set lookup raised TypeError instead of refusing. The echoed value is cut.
+            if not isinstance(status, str) or status not in VALID_STATUSES:
                 return {
                     "ok": False,
                     "error": (
-                        f"Invalid status: {status!r}. Must be one of: {sorted(VALID_STATUSES)}"
+                        f"Invalid status: {repr(status)[:64]}. "
+                        f"Must be one of: {sorted(VALID_STATUSES)}"
                     ),
                 }
             note = note or f"Unparked by {actor} (→ {status})"
