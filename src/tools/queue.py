@@ -1087,22 +1087,28 @@ def _past_ttl(task: dict, created: datetime, now: datetime) -> bool:
     stays listed where the operator can see it, with a warning. The submit-time cap does
     not cover this read, because records are also written straight to disk (the
     dispatcher, a hand edit), and one bad record must never fail the whole listing.
+
+    A naive `created` (a hand-written timestamp with no zone) is read as UTC, as
+    _created_sort_key does: compared with the aware `now` it would raise TypeError.
+    The logged value is the record's, so it is cut to a fixed length.
     """
     ttl_days = task.get("ttl_days", 30)
     if isinstance(ttl_days, bool) or not isinstance(ttl_days, int) or ttl_days < 1:
         logger.warning(
-            "unusable ttl_days on task %s: %r — listed as not expired",
+            "unusable ttl_days on task %s: %s — listed as not expired",
             task.get("id"),
-            ttl_days,
+            repr(ttl_days)[:64],
         )
         return False
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
     try:
         return now > created + timedelta(days=ttl_days)
     except OverflowError:
         logger.warning(
-            "ttl_days on task %s overflows the date range: %r — listed as not expired",
+            "ttl_days on task %s overflows the date range: %s — listed as not expired",
             task.get("id"),
-            ttl_days,
+            repr(ttl_days)[:64],
         )
         return False
 
@@ -1596,9 +1602,7 @@ def _matching_tasks(
     # Nobody passes this flag except to audit the failure path, so the thing asked for is
     # the thing shown first. The ordering within each group is unchanged.
     def _sort_key(t: dict) -> tuple[int, datetime]:
-        c = t.get("created")
-        created = c if isinstance(c, datetime) else datetime.min.replace(tzinfo=UTC)
-        return (1 if t.get("_location") == LOCATION_DEAD_LETTER else 0, created)
+        return (1 if t.get("_location") == LOCATION_DEAD_LETTER else 0, _created_sort_key(t))
 
     filtered.sort(key=_sort_key, reverse=True)
     return filtered

@@ -25,7 +25,9 @@ All notable changes to this project will be documented in this file.
   made every `list_tasks` raise, and every `GET /tasks` return 500. `submit_task` now takes an
   integer from 1 to `TTL_DAYS_MAX` (365), and refuses `bool`. On the read path, a record whose
   `ttl_days` is not a usable day count (it can be written to disk by other writers) is listed
-  as not expired, with a warning naming the task, instead of failing the listing.
+  as not expired, with a warning naming the task (the value cut to 64 characters), instead of
+  failing the listing. A naive `created` timestamp on such a record is read as UTC in the TTL
+  check and the listing sort, where it used to raise `TypeError` the same way.
 
 ### Tests
 

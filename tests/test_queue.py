@@ -763,7 +763,7 @@ def _plant_ttl(tmp_path, ttl_days) -> str:
     return r["task_id"]
 
 
-@pytest.mark.parametrize("ttl_days", [999999999, 10**10, "x", 0])
+@pytest.mark.parametrize("ttl_days", [999999999, 10**10, "x", 0, True])
 def test_a_bad_ttl_on_disk_does_not_break_the_listing(tmp_path, caplog, ttl_days):
     """
     The finding's probe, planted directly: one record whose ttl_days overflows the date
@@ -780,6 +780,33 @@ def test_a_bad_ttl_on_disk_does_not_break_the_listing(tmp_path, caplog, ttl_days
     assert listed == {healthy, bad}
     assert {t["id"] for t in page["tasks"]} == {healthy, bad}
     assert any(bad in r.getMessage() and "ttl_days" in r.getMessage() for r in caplog.records)
+
+
+def test_a_naive_created_on_disk_does_not_break_the_listing(tmp_path):
+    """A hand-written timestamp with no zone used to raise TypeError in the TTL compare."""
+    healthy = make_task(tmp_path)["task_id"]
+    bad = _plant_ttl(tmp_path, 30)
+    path = next(p for p in tmp_path.glob("*.yml") if bad in p.read_text())
+    data = yaml.safe_load(path.read_text())
+    data["created"] = datetime(2026, 12, 1, 10, 0, 0)  # no tzinfo
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+    assert yaml.safe_load(path.read_text())["created"].tzinfo is None
+
+    listed = {t["id"] for t in list_tasks_handler(queue_dir=str(tmp_path))}
+    page = list_tasks_page_handler(queue_dir=str(tmp_path))
+
+    assert listed == {healthy, bad}
+    assert {t["id"] for t in page["tasks"]} == {healthy, bad}
+
+
+def test_the_ttl_warning_does_not_log_an_unbounded_value(tmp_path, caplog):
+    bad = _plant_ttl(tmp_path, "y" * 10_000)
+
+    with caplog.at_level("WARNING", logger="src.tools.queue"):
+        list_tasks_handler(queue_dir=str(tmp_path))
+
+    [record] = [r for r in caplog.records if bad in r.getMessage()]
+    assert len(record.getMessage()) < 300
 
 
 def test_a_valid_ttl_still_ages_a_finished_record_out(tmp_path):
