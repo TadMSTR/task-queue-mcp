@@ -493,6 +493,21 @@ def _public_task(task: dict) -> dict:
     return public
 
 
+def _public_tasks(tasks: list[dict]) -> list[dict]:
+    """_public_task over a listing, per record: one that raises is skipped and logged."""
+    public = []
+    for task in tasks:
+        try:
+            public.append(_public_task(task))
+        except Exception as exc:  # per-record guard: logged, not swallowed
+            logger.warning(
+                "Skipping task file %s in list_tasks: %s",
+                str(task.get("_path"))[-128:],
+                type(exc).__name__,
+            )
+    return public
+
+
 # Recorded on history entries written through the HTTP control routes: which client made
 # the change. `actor` stays OPERATOR_ACTOR for all of them, because every one of those
 # clients acts as the operator. `channel` answers the question actor cannot: whether it
@@ -1121,6 +1136,18 @@ def _past_ttl(task: dict, created: datetime, now: datetime) -> bool:
         return False
 
 
+def _stored_status(task: dict) -> object:
+    # `status` is read from disk, and a direct-YAML writer can leave a list or mapping there.
+    # Both are unhashable, so every `in` test on a status set raised TypeError and the caller
+    # got a tool exception instead of a refusal, with the repair path never reached. A
+    # non-string status is read as its repr, cut to 64 characters: a string outside
+    # VALID_STATUSES, which the repair path and the refusals already handle.
+    status = task.get("status")
+    if status is None or isinstance(status, str):
+        return status
+    return repr(status)[:64]
+
+
 def _created_sort_key(task: dict) -> datetime:
     # A naive and an aware datetime can't be compared, so one hand-written naive `created`
     # would make every later submit with the key raise. A naive value is read as UTC.
@@ -1503,6 +1530,63 @@ def _create_task(
     return result
 
 
+def _listing_keeps(
+    task: dict,
+    now: datetime,
+    target_agent: str | None,
+    source_agent: str | None,
+    status_filter: set[str] | None,
+    task_type: str | None,
+) -> bool:
+    """Whether _matching_tasks lists this record: the TTL exemptions, then the filters."""
+    # TTL filter: skip tasks past their TTL. TTL enforcement is authoritative in the
+    # dispatcher, but we filter here too so agents don't act on stale items if the
+    # dispatcher falls behind.
+    #
+    # NON-TERMINAL TASKS ARE EXEMPT (vikunja#395). This used to exempt only `parked`,
+    # which meant open work — submitted, approved, in-progress, routing-failed —
+    # silently disappeared from every listing once it passed ttl_days, while still
+    # sitting on disk waiting for someone. That is not a stale-item guard, it is a
+    # blind spot, and it is how a queue sweep found 17 stranded tasks after this same
+    # tool reported 13: the four oldest had aged out of the listing that was used to
+    # count them.
+    #
+    # The original reasoning still holds for finished work, so terminal records still
+    # age out of the default view. But nothing that is still someone's responsibility
+    # should be hidden by a clock — an agent handed a stale open task can judge it,
+    # whereas nobody can act on a task they cannot see.
+    # DEAD LETTERS ARE EXEMPT TOO, for the same reason parked and open work are. A
+    # dead-lettered task carries the status the dispatcher last wrote — `failed`,
+    # which is terminal — so without this every one of the seventeen would age out of
+    # the very listing added to reveal them: the newest is past its ttl_days, and
+    # `include_dead_letters=True` would have returned an empty list. Ageing out is for
+    # finished work. A dead letter is unfinished work with no route, and a clock must
+    # not be what hides it.
+    created = task.get("created")
+    # A status written to disk as a list or mapping is unhashable, and a set lookup on
+    # it raised TypeError for the whole listing. Such a record never ages out and never
+    # matches a status filter, so it stays visible in the unfiltered view.
+    status = task.get("status")
+    status_is_str = isinstance(status, str)
+    if (
+        task.get("_location") != LOCATION_DEAD_LETTER
+        and status_is_str
+        and status not in NON_TERMINAL_STATUSES
+        and created
+        and isinstance(created, datetime)
+        and _past_ttl(task, created, now)
+    ):
+        return False
+
+    if target_agent and task.get("target_agent") != target_agent:
+        return False
+    if source_agent and task.get("source_agent") != source_agent:
+        return False
+    if status_filter and (not status_is_str or status not in status_filter):
+        return False
+    return not (task_type and task.get("task_type") != task_type)
+
+
 def _matching_tasks(
     target_agent: str | None,
     source_agent: str | None,
@@ -1553,55 +1637,20 @@ def _matching_tasks(
     now = _now()
     filtered = []
     for task in tasks:
-        # TTL filter: skip tasks past their TTL. TTL enforcement is authoritative in the
-        # dispatcher, but we filter here too so agents don't act on stale items if the
-        # dispatcher falls behind.
-        #
-        # NON-TERMINAL TASKS ARE EXEMPT (vikunja#395). This used to exempt only `parked`,
-        # which meant open work — submitted, approved, in-progress, routing-failed —
-        # silently disappeared from every listing once it passed ttl_days, while still
-        # sitting on disk waiting for someone. That is not a stale-item guard, it is a
-        # blind spot, and it is how a queue sweep found 17 stranded tasks after this same
-        # tool reported 13: the four oldest had aged out of the listing that was used to
-        # count them.
-        #
-        # The original reasoning still holds for finished work, so terminal records still
-        # age out of the default view. But nothing that is still someone's responsibility
-        # should be hidden by a clock — an agent handed a stale open task can judge it,
-        # whereas nobody can act on a task they cannot see.
-        # DEAD LETTERS ARE EXEMPT TOO, for the same reason parked and open work are. A
-        # dead-lettered task carries the status the dispatcher last wrote — `failed`,
-        # which is terminal — so without this every one of the seventeen would age out of
-        # the very listing added to reveal them: the newest is past its ttl_days, and
-        # `include_dead_letters=True` would have returned an empty list. Ageing out is for
-        # finished work. A dead letter is unfinished work with no route, and a clock must
-        # not be what hides it.
-        created = task.get("created")
-        # A status written to disk as a list or mapping is unhashable, and a set lookup on
-        # it raised TypeError for the whole listing. Such a record never ages out and never
-        # matches a status filter, so it stays visible in the unfiltered view.
-        status = task.get("status")
-        status_is_str = isinstance(status, str)
-        if (
-            task.get("_location") != LOCATION_DEAD_LETTER
-            and status_is_str
-            and status not in NON_TERMINAL_STATUSES
-            and created
-            and isinstance(created, datetime)
-            and _past_ttl(task, created, now)
-        ):
+        # Per record: a shape nobody listed drops this one record, with a warning naming its
+        # file, instead of failing every listing. The guards inside are hardened one shape at
+        # a time (ttl_days, naive created, unhashable status); this is the catch for the rest.
+        try:
+            keep = _listing_keeps(task, now, target_agent, source_agent, status_filter, task_type)
+        except Exception as exc:  # per-record guard: logged, not swallowed
+            logger.warning(
+                "Skipping task file %s in list_tasks: %s",
+                str(task.get("_path"))[-128:],
+                type(exc).__name__,
+            )
             continue
-
-        if target_agent and task.get("target_agent") != target_agent:
-            continue
-        if source_agent and task.get("source_agent") != source_agent:
-            continue
-        if status_filter and (not status_is_str or status not in status_filter):
-            continue
-        if task_type and task.get("task_type") != task_type:
-            continue
-
-        filtered.append(task)
+        if keep:
+            filtered.append(task)
 
     # Created descending, but DEAD LETTERS FIRST when they were asked for.
     #
@@ -1654,7 +1703,7 @@ def list_tasks_handler(
         include_dead_letters,
         queue_dir,
     )
-    return [_public_task(t) for t in matched[:limit]]
+    return _public_tasks(matched[:limit])
 
 
 def list_tasks_page_handler(
@@ -1693,7 +1742,7 @@ def list_tasks_page_handler(
     )
     page = matched[:limit]
     return {
-        "tasks": [_public_task(t) for t in page],
+        "tasks": _public_tasks(page),
         "count": len(matched),
         "truncated": len(matched) > len(page),
     }
@@ -1784,7 +1833,7 @@ def update_task_handler(
         if task.get("_location") == LOCATION_ARCHIVE:
             return {"ok": False, "error": "task is archived and cannot be updated"}
 
-        current_status = task.get("status")
+        current_status = _stored_status(task)
 
         if current_status in TERMINAL_STATUSES:
             return {
@@ -2080,7 +2129,7 @@ def set_task_status_handler(
         if task is None:
             return _not_found(queue_dir, task_id)
 
-        current_status = task.get("status")
+        current_status = _stored_status(task)
 
         # First, and under the lock: an unpark that lost a race to another unpark finds the
         # task already moved and stops here. Before 0.20.0 it fell through to the operator
@@ -2121,6 +2170,18 @@ def set_task_status_handler(
                     ),
                 }
             note = note or f"Unparked by {actor} (→ {status})"
+
+        # A target equal to the current status moves nothing, but it still wrote an
+        # "Unparked" history entry and reported ok with the task left parked (a hand-written
+        # `parked_from: parked`, or an explicit status="parked"). Refuse it instead.
+        if require_current is not None and status == current_status:
+            return {
+                "ok": False,
+                "error": (
+                    f"task is already {current_status!r}: pass an explicit status to move it. "
+                    f"Valid statuses: {sorted(NON_TERMINAL_STATUSES - {current_status})}"
+                ),
+            }
 
         if enforce_ownership:
             owner = task.get("target_agent")
@@ -2394,7 +2455,7 @@ def amend_task_handler(
         if task.get("_location") == LOCATION_ARCHIVE:
             return {"ok": False, "error": "task is archived and cannot be amended"}
 
-        current_status = task.get("status")
+        current_status = _stored_status(task)
         if current_status in TERMINAL_STATUSES:
             return {
                 "ok": False,

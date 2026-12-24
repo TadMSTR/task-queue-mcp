@@ -30,10 +30,25 @@ All notable changes to this project will be documented in this file.
   check and the listing sort, where it used to raise `TypeError` the same way, and a record
   whose `status` is a list or mapping stays listed (it never ages out or matches a status
   filter) instead of raising. A record with a non-string key (YAML reads `1:`, `true:` and
-  `null:` as int, bool and None) no longer makes every listing, and every write to it, raise
-  `AttributeError`. A list or mapping `parked_from`, or a non-string `status` argument, is
-  refused as an invalid status instead of raising `TypeError`, with the echoed value cut to
-  64 characters.
+  `null:` as int, bool and None) no longer makes every MCP listing, and every write to it,
+  raise `AttributeError`. A list or mapping `parked_from`, or a non-string `status` argument,
+  is refused as an invalid status instead of raising `TypeError`, with the echoed value cut
+  to 64 characters.
+- **The HTTP read API encodes records as the MCP transport does.** `GET /tasks` and
+  `GET /tasks/{id}` encoded with `json.dumps`, which refuses a date-typed mapping key (YAML
+  reads `2026-12-24:` as a date) at any depth, so one such record made every page that held it
+  return 500. Both now encode through `pydantic_core`, which writes keys as strings. The
+  listing also has a per-record catch, in the filter and in the page encode: a record that
+  raises on a shape no guard names is left out with a warning naming its file, and `count`
+  leaves it out too, instead of failing the whole listing.
+- **A list or mapping `status` on disk no longer makes the write tools raise.**
+  `set_task_status`, `park_task`, `update_task` and `amend_task` raised `TypeError` at their
+  terminal-status check, so the `allow_override` repair path for a mis-written status was
+  never reached for this shape. A non-string stored status is now read as an unknown status:
+  the repair path takes it, transitions are refused, and an amendment is appended.
+- **Unparking to `parked` is refused.** A target equal to the current status (a hand-written
+  `parked_from: parked`, or an explicit `status="parked"`) reported `ok` and wrote an
+  "Unparked" history entry with the task still parked.
 
 ### Tests
 

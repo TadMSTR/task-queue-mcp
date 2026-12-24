@@ -8,6 +8,7 @@ from datetime import date, datetime
 
 import anyio.to_thread
 from fastmcp import FastMCP
+from pydantic_core import to_jsonable_python
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -495,9 +496,17 @@ def _json_default(value):
     return str(value)
 
 
+def _jsonable(value):
+    # Through pydantic_core, as the MCP transport serialises, so the two can't diverge. A
+    # hand-written record can carry a date-typed mapping key (YAML reads `2026-12-24:` as a
+    # date), and json.dumps refuses a non-primitive key whatever `default=` says, so one such
+    # record failed every GET /tasks page that held it. pydantic_core writes keys as strings.
+    return to_jsonable_python(value, fallback=_json_default)
+
+
 def _json(payload: dict, status_code: int = 200) -> Response:
     return Response(
-        json.dumps(payload, default=_json_default),
+        json.dumps(_jsonable(payload)),
         status_code=status_code,
         media_type="application/json",
     )
@@ -813,7 +822,21 @@ async def http_list_tasks(request: Request, client: Client) -> Response:
         # An invalid status raises from the handler, as it does for the MCP tool. Over HTTP
         # that is the caller's mistake, a 400, not a 500.
         return _json({"ok": False, "error": str(exc)}, status_code=400)
-    return _json({"ok": True, **page})
+    # One record that can't be encoded drops out of the page with a warning naming it,
+    # rather than turning the whole page into a 500 (the next unlisted shape, after the
+    # date key above, must degrade to one missing row).
+    tasks = []
+    for task in page["tasks"]:
+        try:
+            tasks.append(_jsonable(task))
+        except Exception as exc:  # per-record guard: logged, not swallowed
+            logger.warning(
+                "Dropping task %s from GET /tasks: cannot encode it (%s)",
+                repr(task.get("id"))[:64] if isinstance(task, dict) else "?",
+                type(exc).__name__,
+            )
+            page["count"] -= 1
+    return _json({"ok": True, **page, "tasks": tasks})
 
 
 @_control_route("/tasks/{task_id}", "GET", SCOPE_READ)
