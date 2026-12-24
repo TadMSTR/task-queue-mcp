@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import yaml
+from pydantic_core import to_jsonable_python
 
 from src.tools import events
 
@@ -494,11 +495,19 @@ def _public_task(task: dict) -> dict:
 
 
 def _public_tasks(tasks: list[dict]) -> list[dict]:
-    """_public_task over a listing, per record: one that raises is skipped and logged."""
+    """
+    _public_task over a listing, per record: one that raises is skipped and logged.
+
+    Each row is also encoded once here, the way the transports will encode the list, so a
+    record that can't be (a YAML alias that refers to itself) drops out alone instead of
+    failing the whole result when FastMCP or the HTTP route serialises it.
+    """
     public = []
     for task in tasks:
         try:
-            public.append(_public_task(task))
+            row = _public_task(task)
+            to_jsonable_python(row, fallback=str)
+            public.append(row)
         except Exception as exc:  # per-record guard: logged, not swallowed
             logger.warning(
                 "Skipping task file %s in list_tasks: %s",
@@ -1741,9 +1750,11 @@ def list_tasks_page_handler(
         queue_dir,
     )
     page = matched[:limit]
+    tasks = _public_tasks(page)
     return {
-        "tasks": _public_tasks(page),
-        "count": len(matched),
+        "tasks": tasks,
+        # A row _public_tasks dropped is not counted as matched either.
+        "count": len(matched) - (len(page) - len(tasks)),
         "truncated": len(matched) > len(page),
     }
 

@@ -932,6 +932,25 @@ def test_a_record_the_listing_cannot_judge_drops_out_alone(tmp_path, monkeypatch
     assert any("RecursionError" in r.getMessage() for r in caplog.records)
 
 
+def test_a_self_referential_record_drops_out_of_the_listing_alone(tmp_path, caplog):
+    """A YAML alias that contains itself failed the encode of the whole MCP list_tasks."""
+    from pydantic_core import to_jsonable_python
+
+    healthy = make_task(tmp_path, summary="healthy")["task_id"]
+    bad, _ = _plant_open_record(tmp_path, "loop: &x\n  - *x")
+
+    with caplog.at_level("WARNING", logger="src.tools.queue"):
+        listed = list_tasks_handler(queue_dir=str(tmp_path))
+        page = list_tasks_page_handler(queue_dir=str(tmp_path))
+
+    assert {t["id"] for t in listed} == {healthy}
+    assert {t["id"] for t in page["tasks"]} == {healthy}
+    assert page["count"] == 1
+    to_jsonable_python(listed)  # the transport's encode no longer raises
+    assert any("ValueError" in r.getMessage() for r in caplog.records)
+    assert bad
+
+
 def _plant_status(tmp_path, status) -> str:
     task_id = make_task(tmp_path)["task_id"]
     path = next(p for p in tmp_path.glob("*.yml") if task_id in p.read_text())

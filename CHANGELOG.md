@@ -39,8 +39,9 @@ All notable changes to this project will be documented in this file.
   reads `2026-12-24:` as a date) at any depth, so one such record made every page that held it
   return 500. Both now encode through `pydantic_core`, which writes keys as strings. The
   listing also has a per-record catch, in the filter and in the page encode: a record that
-  raises on a shape no guard names is left out with a warning naming its file, and `count`
-  leaves it out too, instead of failing the whole listing.
+  raises on a shape no guard names, or can't be encoded (a YAML alias that refers to itself
+  failed the encode of the whole MCP `list_tasks` result), is left out with a warning naming
+  its file, and `count` leaves it out too, instead of failing the whole listing.
 - **A list or mapping `status` on disk no longer makes the write tools raise.**
   `set_task_status`, `park_task`, `update_task` and `amend_task` raised `TypeError` at their
   terminal-status check, so the `allow_override` repair path for a mis-written status was
