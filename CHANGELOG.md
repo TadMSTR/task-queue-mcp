@@ -4,6 +4,35 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-24
+
+### Fixed
+
+- **A lost `unpark_task` race no longer reaches the operator's transitions**
+  (code-review `6aad9c5f0927f2a4`). `unpark_task_handler` checked that the task was parked,
+  and chose its target, from a read taken before the write lock. If a concurrent unpark had
+  already restored the task, the agent-path check (which ran only while the task was still
+  parked) did not fire, and the stale target went through the operator rules. An agent could
+  land `approved` (on a task the operator had parked from `pending-approval`), `cancelled`,
+  `routing-failed` or `submitted`. `set_task_status_handler` takes two new keyword-only
+  arguments, `require_current` and `restore_parked_from`, and both are resolved from the
+  record read under the lock. The losing unpark is now refused with `task is not parked`, on
+  the operator path too, so it writes no second transition. The `SECURITY[accepted]` note on
+  this race is retired.
+- **`ttl_days` is bounded, and one bad record can no longer break `list_tasks`**
+  (code-review `7df67658ab479588`). `submit_task` accepted any `ttl_days` of 1 or more. A
+  value large enough to overflow `created + timedelta(days=ttl_days)` on one terminal record
+  made every `list_tasks` raise, and every `GET /tasks` return 500. `submit_task` now takes an
+  integer from 1 to `TTL_DAYS_MAX` (365), and refuses `bool`. On the read path, a record whose
+  `ttl_days` is not a usable day count (it can be written to disk by other writers) is listed
+  as not expired, with a warning naming the task, instead of failing the listing.
+
+### Tests
+
+- `park_task` and `unpark_task` are pinned to `bind_actor` (code-review `ea1d2806b23e4af5`):
+  an agent passing `actor="operator"` is refused, and the task is not moved. Replacing
+  `bind_actor(actor)` with `True, actor` in either tool now fails the suite.
+
 ## [0.19.0] - 2026-12-17
 
 ### Added

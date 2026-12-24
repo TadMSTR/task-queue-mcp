@@ -693,3 +693,22 @@ def test_a_slow_list_does_not_block_other_requests(env, monkeypatch):
     assert summary.json()["total"] == 1
     assert listed.status_code == 200
     assert released == [True], "the summary only ran after the list's handler timed out"
+
+
+# ── read path survives a bad record (code-review 7df67658ab479588) ──────
+
+
+def test_list_tasks_survives_an_overflowing_ttl_on_disk(env, client):
+    """One planted ttl_days: 999999999 used to turn every GET /tasks into a 500."""
+    _, tmp_path = env
+    r = _seed_result(tmp_path)
+    path = tmp_path / r["filename"]
+    data = yaml.safe_load(path.read_text())
+    data["status"] = "completed"
+    data["ttl_days"] = 999999999
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+
+    resp = client.get("/tasks", headers=AUTH)
+
+    assert resp.status_code == 200, resp.text
+    assert r["task_id"] in {t["id"] for t in resp.json()["tasks"]}

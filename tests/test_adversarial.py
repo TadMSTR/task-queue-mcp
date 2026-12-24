@@ -421,6 +421,148 @@ def test_park_and_unpark_notes_name_the_acting_agent(server, victim_task, as_vic
 
 
 # --------------------------------------------------------------------------- #
+# park/unpark bind the actor too (code-review ea1d2806b23e4af5)
+# These are @mcp.tool bodies, which mutmut never reaches, so only these pin bind_actor.
+# --------------------------------------------------------------------------- #
+
+
+def test_cannot_park_as_the_operator(server, victim_task, as_attacker):
+    out = server.park_task(task_id=victim_task, actor="operator")
+
+    assert out["ok"] is False
+    assert "does not match the authenticated identity" in out["error"]
+    assert server.get_task(victim_task)["status"] == "in-progress"
+
+
+def test_cannot_unpark_to_approved_as_the_operator(server, unapproved_task, tmp_path, as_attacker):
+    """The F-01 bypass, if bind_actor were dropped: `operator` is exempt from every rule."""
+    _operator_park(tmp_path, unapproved_task)
+
+    out = server.unpark_task(task_id=unapproved_task, actor="operator", status="approved")
+
+    assert out["ok"] is False
+    assert "does not match the authenticated identity" in out["error"]
+    task = server.get_task(unapproved_task)
+    assert task["status"] == "parked"
+    assert task["status"] != "approved"
+
+
+# --------------------------------------------------------------------------- #
+# Two racing unparks: the loser must not reach the operator rules
+# (code-review 6aad9c5f0927f2a4)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def unpark_wins_first(monkeypatch, tmp_path):
+    """
+    Interleave a competing unpark ahead of the call under test, deterministically.
+
+    The first time the call under test asks for the task lock, the competitor runs to
+    completion first (taking and releasing the real lock itself), and only then is the lock
+    handed over. That is the losing side of a real race: whatever the call read before the
+    lock is stale by the time it holds it.
+    """
+    import contextlib
+
+    import src.tools.queue as q
+
+    real_lock = q._task_lock
+    state = {"competitor": None, "ran": False}
+
+    @contextlib.contextmanager
+    def lock(queue_dir, task_id):
+        if state["competitor"] is not None and not state["ran"]:
+            state["ran"] = True
+            out = state["competitor"]()
+            assert out["ok"] is True, out
+        with real_lock(queue_dir, task_id):
+            yield
+
+    monkeypatch.setattr(q, "_task_lock", lock)
+
+    def arm(actor):
+        state["competitor"] = lambda: q.unpark_task_handler(
+            task_id=state["task_id"], actor=actor, queue_dir=str(tmp_path)
+        )
+
+    def set_task(task_id):
+        state["task_id"] = task_id
+
+    return arm, set_task
+
+
+def test_agent_losing_an_unpark_race_cannot_self_approve(
+    server, unapproved_task, tmp_path, as_victim, unpark_wins_first
+):
+    """Case 1: the operator parked it from pending-approval; the agent races two unparks."""
+    arm, set_task = unpark_wins_first
+    _operator_park(tmp_path, unapproved_task)
+    set_task(unapproved_task)
+    arm(VICTIM)
+
+    out = server.unpark_task(task_id=unapproved_task, actor=VICTIM, status="approved")
+
+    assert out["ok"] is False
+    assert "not parked" in out["error"]
+    assert server.get_task(unapproved_task)["status"] == "pending-approval"
+
+
+@pytest.mark.parametrize("target", ["cancelled", "routing-failed", "submitted"])
+def test_agent_losing_an_unpark_race_cannot_reach_an_operator_transition(
+    server, victim_task, tmp_path, as_victim, unpark_wins_first, target
+):
+    """Case 2: no operator needed. Park its own approved task, then race the unparks."""
+    arm, set_task = unpark_wins_first
+    _status_on_disk(tmp_path, victim_task, "approved")
+    assert server.park_task(task_id=victim_task, actor=VICTIM)["ok"] is True
+    set_task(victim_task)
+    arm(VICTIM)
+
+    out = server.unpark_task(task_id=victim_task, actor=VICTIM, status=target)
+
+    assert out["ok"] is False
+    assert "not parked" in out["error"]
+    assert server.get_task(victim_task)["status"] == "approved"
+
+
+def test_operator_losing_an_unpark_race_writes_no_second_transition(
+    server, unapproved_task, tmp_path, unpark_wins_first
+):
+    """The operator side of the same race, which the old acceptance tolerated."""
+    from src.tools.queue import unpark_task_handler
+
+    arm, set_task = unpark_wins_first
+    _operator_park(tmp_path, unapproved_task)
+    set_task(unapproved_task)
+    arm("operator")
+    history_before = len(server.get_task(unapproved_task)["history"])
+
+    out = unpark_task_handler(
+        task_id=unapproved_task, actor="operator", status="approved", queue_dir=str(tmp_path)
+    )
+
+    assert out["ok"] is False
+    assert "not parked" in out["error"]
+    task = server.get_task(unapproved_task)
+    assert task["status"] == "pending-approval"
+    # Exactly one entry was added, by the competitor that won.
+    assert len(task["history"]) == history_before + 1
+
+
+def test_unpark_with_no_race_still_restores_parked_from(server, victim_task, as_victim):
+    """Control: the restore path resolves parked_from under the lock and still lands."""
+    assert server.park_task(task_id=victim_task, actor=VICTIM)["ok"] is True
+
+    out = server.unpark_task(task_id=victim_task, actor=VICTIM, status="")
+
+    assert out["ok"] is True, out
+    task = server.get_task(victim_task)
+    assert task["status"] == "in-progress"
+    assert "parked_from" not in task
+
+
+# --------------------------------------------------------------------------- #
 # dedupe_key: one agent must not be able to suppress another's task
 # --------------------------------------------------------------------------- #
 

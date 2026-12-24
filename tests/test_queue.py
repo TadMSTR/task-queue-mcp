@@ -13,6 +13,7 @@ from src.tools.queue import (
     OPERATOR_ACTOR,
     SELF_TERMINAL_TASK_TYPES,
     TERMINAL_STATUSES,
+    TTL_DAYS_MAX,
     VALID_STATUSES,
     VALID_TASK_TYPES,
     VALID_TRANSITIONS,
@@ -21,6 +22,7 @@ from src.tools.queue import (
     cancel_task_handler,
     get_task_handler,
     list_tasks_handler,
+    list_tasks_page_handler,
     park_task_handler,
     set_task_status_handler,
     submit_task_handler,
@@ -732,6 +734,63 @@ def test_ttl_boundary_one_accepted(tmp_path):
         queue_dir=str(tmp_path),
     )
     assert result["ok"] is True
+
+
+@pytest.mark.parametrize("ttl_days", [TTL_DAYS_MAX + 1, 10**9, 999999999, True, False, 1.5])
+def test_ttl_out_of_range_or_not_an_int_rejected(tmp_path, ttl_days):
+    """code-review 7df67658ab479588: the cap, and bool (isinstance(True, int) holds)."""
+    result = make_task(tmp_path, task_type="notify", ttl_days=ttl_days)
+
+    assert result["ok"] is False
+    assert f"from 1 to {TTL_DAYS_MAX}" in result["error"]
+    assert list(tmp_path.glob("*.yml")) == []
+
+
+def test_ttl_at_the_cap_accepted(tmp_path):
+    assert TTL_DAYS_MAX == 365
+    assert make_task(tmp_path, ttl_days=TTL_DAYS_MAX)["ok"] is True
+
+
+def _plant_ttl(tmp_path, ttl_days) -> str:
+    """A finished record with ttl_days written straight to disk, past the submit check."""
+    r = make_task(tmp_path, task_type="notify")
+    assert r["ok"] is True, r
+    path = tmp_path / r["filename"]
+    data = yaml.safe_load(path.read_text())
+    assert data["status"] == "completed"
+    data["ttl_days"] = ttl_days
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+    return r["task_id"]
+
+
+@pytest.mark.parametrize("ttl_days", [999999999, 10**10, "x", 0])
+def test_a_bad_ttl_on_disk_does_not_break_the_listing(tmp_path, caplog, ttl_days):
+    """
+    The finding's probe, planted directly: one record whose ttl_days overflows the date
+    arithmetic (or is not a day count) used to make every list_tasks raise. It must now be
+    listed, as not expired, alongside the healthy records, with one warning naming it.
+    """
+    healthy = make_task(tmp_path)["task_id"]
+    bad = _plant_ttl(tmp_path, ttl_days)
+
+    with caplog.at_level("WARNING", logger="src.tools.queue"):
+        listed = {t["id"] for t in list_tasks_handler(queue_dir=str(tmp_path))}
+        page = list_tasks_page_handler(queue_dir=str(tmp_path))
+
+    assert listed == {healthy, bad}
+    assert {t["id"] for t in page["tasks"]} == {healthy, bad}
+    assert any(bad in r.getMessage() and "ttl_days" in r.getMessage() for r in caplog.records)
+
+
+def test_a_valid_ttl_still_ages_a_finished_record_out(tmp_path):
+    """Control: the guard only spares unusable values, not every terminal record."""
+    bad = _plant_ttl(tmp_path, 1)
+    path = next(tmp_path.glob("*.yml"))
+    data = yaml.safe_load(path.read_text())
+    data["created"] = datetime.now(UTC) - timedelta(days=3)
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+
+    assert bad not in {t["id"] for t in list_tasks_handler(queue_dir=str(tmp_path))}
 
 
 # ---------------------------------------------------------------------------
