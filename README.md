@@ -42,7 +42,7 @@ submit_task(
     requires_approval=False,  # explicit override of approval gate
     priority="normal",  # normal | high | urgent (default: normal)
     context_refs=["/srv/agents/build-plans/qmd/plan.md"],  # absolute paths only
-    ttl_days=30,
+    ttl_days=30,  # 1-365 (default: 30)
     workflow_mode="semi-auto",  # semi-auto | auto | manual-then-auto (default: semi-auto)
     originating_task_id=None,  # UUID of the parent task, if this is a return task
     build_name=None,  # optional: the build this task belongs to ([A-Za-z0-9_-], ≤128)
@@ -216,7 +216,7 @@ list_tasks(
 
 **An unrecognised `status` is an error, not an empty result (since v0.6.0).** It used to be filtered on silently, which is how a sweep for `status="pending"` — never a status here — returned `[]` for months, indistinguishable from "no work for you". An empty list is a legitimate answer to a well-formed question, so the only way to tell a typo apart from an empty queue is to refuse the typo. Whitespace and a trailing comma are still tolerated; an empty string still means no filter.
 
-**Terminal** tasks past their `ttl_days` are excluded. The dispatcher is authoritative for TTL archiving, but `list_tasks` filters finished records out proactively so agents don't act on stale items.
+**Terminal** tasks past their `ttl_days` are excluded. The dispatcher is authoritative for TTL archiving, but `list_tasks` filters finished records out proactively so agents don't act on stale items. `submit_task` takes `ttl_days` from 1 to 365 (since v0.20.0). A record written to disk by another writer with a `ttl_days` that is not a usable day count (not an integer, below 1, or large enough to overflow the date arithmetic) is listed as not expired, with a warning, rather than failing the whole listing.
 
 Non-terminal tasks are **never** TTL-filtered (since v0.8.1, vikunja#395). Open work used to vanish from listings after `ttl_days` while still sitting on disk waiting for someone — a blind spot rather than a guard, and one that had already caused a queue sweep to find 17 stranded tasks where this tool reported 13. Nothing that is still someone's responsibility should be hidden by a clock: an agent handed a stale open task can judge it, whereas nobody can act on a task they cannot see.
 
@@ -309,6 +309,8 @@ unpark_task(task_id="...", actor="operator", status=None)
 Parking changes only the status — the YAML never moves. The task keeps appearing in `list_tasks`, is exempt from TTL expiry, and nothing picks it up, because the dispatcher's pickup loops match `submitted` and `routing-failed` only. The prior status is recorded in `parked_from` and cleared on the way out, so it can never go stale. The operator may pass `status` to `unpark_task` to send the task somewhere other than where it came from — required for a task parked by a direct-YAML writer, which carries no `parked_from`.
 
 An agent may not. On the agent path an unpark only restores `parked_from`, and an agent cannot park a task that is `submitted`, `pending-approval` or `routing-failed`. Both rules exist so that park + unpark cannot carry a task across the approval gate: until v0.14.1 an agent could park its own unapproved task and unpark it to `approved`, or to `routing-failed`, which the dispatcher relaunches as already approved. The history note names whoever parked or unparked (`Parked by <actor>`).
+
+`unpark_task` checks that the task is parked, and reads `parked_from`, under the task's write lock (since v0.20.0). Of two unparks that race, the second finds the task already moved and is refused with `task is not parked`. Before that, the losing call carried a target from a stale read past the agent-path check.
 
 Park is for "not now, but don't lose this". A long-idle task is not necessarily neglect, and `parked` is the vocabulary that distinguishes a deliberate bookmark from something genuinely abandoned.
 
@@ -676,7 +678,7 @@ This covers `source_agent` on `submit_task` too, which is an identity claim and 
 
 ## Task File Schema
 
-Tasks are YAML files in `~/.claude/task-queue/`, named `YYYYMMDD-HHMMSS-<uuid-prefix>.yml`. Two optional top-level fields were added in v0.14.0: `build_name` and `audit_round` (see `submit_task`). A third, `handoff_seq`, was added in v0.16.0 and appears only on `pre_audit` tasks. v0.17.0 added `dedupe_key` and the `dedupe` block (see `submit_task`). v0.18.0 added the `fixcheck` task type, with no new fields. v0.19.0 added `audit_outcome`, on security returns only. Records without them are unchanged. All writes are atomic (write to `.tmp`, then `os.rename()`). Per-task file locks via `fcntl.flock` (`.locks/`) prevent races between concurrent MCP calls. The dispatcher writes queue files directly and does not take them, so a dispatcher write can still race a write from this server. An absorb narrows that window by checking that the file is unchanged before it writes, and re-reading it if not.
+Tasks are YAML files in `~/.claude/task-queue/`, named `YYYYMMDD-HHMMSS-<uuid-prefix>.yml`. Two optional top-level fields were added in v0.14.0: `build_name` and `audit_round` (see `submit_task`). A third, `handoff_seq`, was added in v0.16.0 and appears only on `pre_audit` tasks. v0.17.0 added `dedupe_key` and the `dedupe` block (see `submit_task`). v0.18.0 added the `fixcheck` task type, with no new fields. v0.19.0 added `audit_outcome`, on security returns only. v0.20.0 caps `ttl_days` at 365 on submit, with no new fields. Records without them are unchanged. All writes are atomic (write to `.tmp`, then `os.rename()`). Per-task file locks via `fcntl.flock` (`.locks/`) prevent races between concurrent MCP calls. The dispatcher writes queue files directly and does not take them, so a dispatcher write can still race a write from this server. An absorb narrows that window by checking that the file is unchanged before it writes, and re-reading it if not.
 
 For the full schema and lifecycle documentation, see the [homelab-agent component doc](https://github.com/TadMSTR/homelab-agent/blob/main/docs/components/agent/task-queue-mcp.md).
 

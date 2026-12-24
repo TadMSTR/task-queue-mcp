@@ -13,6 +13,7 @@ from src.tools.queue import (
     OPERATOR_ACTOR,
     SELF_TERMINAL_TASK_TYPES,
     TERMINAL_STATUSES,
+    TTL_DAYS_MAX,
     VALID_STATUSES,
     VALID_TASK_TYPES,
     VALID_TRANSITIONS,
@@ -21,6 +22,7 @@ from src.tools.queue import (
     cancel_task_handler,
     get_task_handler,
     list_tasks_handler,
+    list_tasks_page_handler,
     park_task_handler,
     set_task_status_handler,
     submit_task_handler,
@@ -732,6 +734,311 @@ def test_ttl_boundary_one_accepted(tmp_path):
         queue_dir=str(tmp_path),
     )
     assert result["ok"] is True
+
+
+@pytest.mark.parametrize("ttl_days", [TTL_DAYS_MAX + 1, 10**9, 999999999, True, False, 1.5])
+def test_ttl_out_of_range_or_not_an_int_rejected(tmp_path, ttl_days):
+    """code-review 7df67658ab479588: the cap, and bool (isinstance(True, int) holds)."""
+    result = make_task(tmp_path, task_type="notify", ttl_days=ttl_days)
+
+    assert result["ok"] is False
+    assert f"from 1 to {TTL_DAYS_MAX}" in result["error"]
+    assert list(tmp_path.glob("*.yml")) == []
+
+
+def test_ttl_at_the_cap_accepted(tmp_path):
+    assert TTL_DAYS_MAX == 365
+    assert make_task(tmp_path, ttl_days=TTL_DAYS_MAX)["ok"] is True
+
+
+def _plant_ttl(tmp_path, ttl_days) -> str:
+    """A finished record with ttl_days written straight to disk, past the submit check."""
+    r = make_task(tmp_path, task_type="notify")
+    assert r["ok"] is True, r
+    path = tmp_path / r["filename"]
+    data = yaml.safe_load(path.read_text())
+    assert data["status"] == "completed"
+    data["ttl_days"] = ttl_days
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+    return r["task_id"]
+
+
+@pytest.mark.parametrize("ttl_days", [999999999, 10**10, "x", 0, True])
+def test_a_bad_ttl_on_disk_does_not_break_the_listing(tmp_path, caplog, ttl_days):
+    """
+    The finding's probe, planted directly: one record whose ttl_days overflows the date
+    arithmetic (or is not a day count) used to make every list_tasks raise. It must now be
+    listed, as not expired, alongside the healthy records, with one warning naming it.
+    """
+    healthy = make_task(tmp_path)["task_id"]
+    bad = _plant_ttl(tmp_path, ttl_days)
+
+    with caplog.at_level("WARNING", logger="src.tools.queue"):
+        listed = {t["id"] for t in list_tasks_handler(queue_dir=str(tmp_path))}
+        page = list_tasks_page_handler(queue_dir=str(tmp_path))
+
+    assert listed == {healthy, bad}
+    assert {t["id"] for t in page["tasks"]} == {healthy, bad}
+    assert any(bad in r.getMessage() and "ttl_days" in r.getMessage() for r in caplog.records)
+
+
+def test_a_naive_created_on_disk_does_not_break_the_listing(tmp_path):
+    """A hand-written timestamp with no zone used to raise TypeError in the TTL compare."""
+    healthy = make_task(tmp_path)["task_id"]
+    bad = _plant_ttl(tmp_path, 30)
+    path = next(p for p in tmp_path.glob("*.yml") if bad in p.read_text())
+    data = yaml.safe_load(path.read_text())
+    # No tzinfo, and relative to now: a fixed date aged this record out once its 30 days ran.
+    data["created"] = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=1)
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+    assert yaml.safe_load(path.read_text())["created"].tzinfo is None
+
+    listed = {t["id"] for t in list_tasks_handler(queue_dir=str(tmp_path))}
+    page = list_tasks_page_handler(queue_dir=str(tmp_path))
+
+    assert listed == {healthy, bad}
+    assert {t["id"] for t in page["tasks"]} == {healthy, bad}
+
+
+def test_the_ttl_warning_does_not_log_an_unbounded_value(tmp_path, caplog):
+    bad = _plant_ttl(tmp_path, "y" * 10_000)
+
+    with caplog.at_level("WARNING", logger="src.tools.queue"):
+        list_tasks_handler(queue_dir=str(tmp_path))
+
+    [record] = [r for r in caplog.records if bad in r.getMessage()]
+    assert len(record.getMessage()) < 300
+
+
+def test_the_ttl_warning_does_not_log_an_unbounded_id(tmp_path, caplog):
+    """The id in the warning is the record's own field, as unbounded as its ttl_days."""
+    _plant_ttl(tmp_path, "x")
+    path = next(tmp_path.glob("*.yml"))
+    data = yaml.safe_load(path.read_text())
+    data["id"] = "z" * 10_000
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+
+    with caplog.at_level("WARNING", logger="src.tools.queue"):
+        list_tasks_handler(queue_dir=str(tmp_path))
+
+    [record] = [r for r in caplog.records if "ttl_days" in r.getMessage()]
+    assert len(record.getMessage()) < 300
+
+
+@pytest.mark.parametrize("status", [["completed"], {"a": 1}])
+def test_an_unhashable_status_on_disk_does_not_break_the_listing(tmp_path, status):
+    """A list or mapping status raised TypeError in the TTL check and the status filter."""
+    healthy = make_task(tmp_path)["task_id"]
+    bad = _plant_ttl(tmp_path, 30)
+    path = next(p for p in tmp_path.glob("*.yml") if bad in p.read_text())
+    data = yaml.safe_load(path.read_text())
+    data["status"] = status
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+
+    listed = {t["id"] for t in list_tasks_handler(queue_dir=str(tmp_path))}
+    page = list_tasks_page_handler(queue_dir=str(tmp_path))
+    filtered = {t["id"] for t in list_tasks_handler(status="submitted", queue_dir=str(tmp_path))}
+
+    assert listed == {healthy, bad}
+    assert {t["id"] for t in page["tasks"]} == {healthy, bad}
+    assert filtered == {healthy}
+
+
+def _plant_open_record(tmp_path, extra: str) -> tuple[str, object]:
+    """An open record with one raw YAML line appended, so non-string keys survive."""
+    task_id = make_task(tmp_path)["task_id"]
+    path = next(p for p in tmp_path.glob("*.yml") if task_id in p.read_text())
+    path.write_text(path.read_text() + extra + "\n")
+    return task_id, path
+
+
+@pytest.mark.parametrize("extra", ["1: x", "true: x", "null: x"])
+def test_a_non_string_key_on_disk_does_not_break_the_listing_or_a_write(tmp_path, extra):
+    """str.startswith on an int, bool or None key raised for the whole listing."""
+    healthy = make_task(tmp_path, summary="healthy")["task_id"]
+    bad, _ = _plant_open_record(tmp_path, extra)
+
+    listed = {t["id"] for t in list_tasks_handler(queue_dir=str(tmp_path))}
+    page = list_tasks_page_handler(queue_dir=str(tmp_path))
+    result = set_task_status_handler(bad, "approved", actor=OPERATOR_ACTOR, queue_dir=str(tmp_path))
+
+    assert listed == {healthy, bad}
+    assert page["count"] == 2
+    assert result["ok"] is True, result
+    assert get_task_handler(bad, queue_dir=str(tmp_path))["status"] == "approved"
+
+
+@pytest.mark.parametrize("parked_from", ["[approved]", "{a: 1}", "'" + "z" * 5000 + "'"])
+def test_an_unusable_parked_from_on_disk_is_refused_not_raised(tmp_path, parked_from):
+    """The locked restore looked a list or mapping up in a set and raised TypeError."""
+    task_id = make_task(tmp_path)["task_id"]
+    assert park_task_handler(task_id, actor=OPERATOR_ACTOR, queue_dir=str(tmp_path))["ok"]
+    path = next(tmp_path.glob("*.yml"))
+    data = yaml.safe_load(path.read_text())
+    data.pop("parked_from")
+    path.write_text(
+        yaml.dump(data, default_flow_style=False, sort_keys=False) + f"parked_from: {parked_from}\n"
+    )
+
+    result = unpark_task_handler(task_id, actor=OPERATOR_ACTOR, queue_dir=str(tmp_path))
+
+    assert result["ok"] is False
+    assert result["error"].startswith("Invalid status")
+    assert len(result["error"]) < 300
+    assert get_task_handler(task_id, queue_dir=str(tmp_path))["status"] == "parked"
+
+
+def test_an_unhashable_status_argument_is_refused_not_raised(tmp_path):
+    task_id = make_task(tmp_path)["task_id"]
+    result = set_task_status_handler(
+        task_id, ["approved"], actor=OPERATOR_ACTOR, queue_dir=str(tmp_path)
+    )
+    assert result["ok"] is False
+    assert result["error"].startswith("Invalid status")
+
+
+@pytest.mark.parametrize("extra", ["2026-12-24: x", "2026-12-24 10:00:00: x", "1.5: x"])
+def test_a_date_or_float_key_on_disk_does_not_break_the_listing(tmp_path, extra):
+    healthy = make_task(tmp_path, summary="healthy")["task_id"]
+    bad, _ = _plant_open_record(tmp_path, extra)
+
+    listed = {t["id"] for t in list_tasks_handler(queue_dir=str(tmp_path))}
+    page = list_tasks_page_handler(queue_dir=str(tmp_path))
+
+    assert listed == {healthy, bad}
+    assert page["count"] == 2
+
+
+def test_a_record_the_listing_cannot_judge_drops_out_alone(tmp_path, monkeypatch, caplog):
+    """The per-record catch: a shape no guard names costs one row, not the listing."""
+    import src.tools.queue as queue_module
+
+    healthy = make_task(tmp_path, summary="healthy")["task_id"]
+    bad = make_task(tmp_path, summary="bad")["task_id"]
+    real = queue_module._listing_keeps
+
+    def keeps(task, *args):
+        if task.get("id") == bad:
+            raise RecursionError("a shape nobody listed")
+        return real(task, *args)
+
+    monkeypatch.setattr(queue_module, "_listing_keeps", keeps)
+    with caplog.at_level("WARNING", logger="src.tools.queue"):
+        listed = {t["id"] for t in list_tasks_handler(queue_dir=str(tmp_path))}
+        page = list_tasks_page_handler(queue_dir=str(tmp_path))
+
+    assert listed == {healthy}
+    assert page["count"] == 1
+    assert any("RecursionError" in r.getMessage() for r in caplog.records)
+
+
+def test_a_self_referential_record_drops_out_of_the_listing_alone(tmp_path, caplog):
+    """A YAML alias that contains itself failed the encode of the whole MCP list_tasks."""
+    from pydantic_core import to_jsonable_python
+
+    healthy = make_task(tmp_path, summary="healthy")["task_id"]
+    bad, _ = _plant_open_record(tmp_path, "loop: &x\n  - *x")
+
+    with caplog.at_level("WARNING", logger="src.tools.queue"):
+        listed = list_tasks_handler(queue_dir=str(tmp_path))
+        page = list_tasks_page_handler(queue_dir=str(tmp_path))
+
+    assert {t["id"] for t in listed} == {healthy}
+    assert {t["id"] for t in page["tasks"]} == {healthy}
+    assert page["count"] == 1
+    to_jsonable_python(listed)  # the transport's encode no longer raises
+    assert any("ValueError" in r.getMessage() for r in caplog.records)
+    assert bad
+
+
+def _plant_status(tmp_path, status) -> str:
+    task_id = make_task(tmp_path)["task_id"]
+    path = next(p for p in tmp_path.glob("*.yml") if task_id in p.read_text())
+    data = yaml.safe_load(path.read_text())
+    data["status"] = status
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+    return task_id
+
+
+@pytest.mark.parametrize("status", [["completed"], {"a": 1}])
+def test_an_unhashable_status_on_disk_takes_the_repair_path(tmp_path, status):
+    """set_task_status raised TypeError, so the repair path never unstuck the record."""
+    task_id = _plant_status(tmp_path, status)
+
+    result = set_task_status_handler(
+        task_id,
+        "approved",
+        actor=OPERATOR_ACTOR,
+        note="repair a hand-written status",
+        allow_override=True,
+        queue_dir=str(tmp_path),
+    )
+
+    assert result["ok"] is True, result
+    assert get_task_handler(task_id, queue_dir=str(tmp_path))["status"] == "approved"
+
+
+@pytest.mark.parametrize("status", [["completed"], {"a": 1}])
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda q, t: set_task_status_handler(t, "approved", actor=OPERATOR_ACTOR, queue_dir=q),
+        lambda q, t: park_task_handler(t, actor=OPERATOR_ACTOR, queue_dir=q),
+        lambda q, t: update_task_handler(t, "in-progress", actor="dev", queue_dir=q),
+        lambda q, t: amend_task_handler(t, "more", actor="test-agent", queue_dir=q),
+    ],
+    ids=["set_task_status", "park_task", "update_task", "amend_task"],
+)
+def test_an_unhashable_status_on_disk_never_raises_in_a_writer(tmp_path, status, call):
+    """Each raised TypeError at its terminal-status test. Now each answers: a transition
+    is refused and writes nothing; an amendment, which moves no status, is appended."""
+    task_id = _plant_status(tmp_path, status)
+    path = next(tmp_path.glob("*.yml"))
+    before = yaml.safe_load(path.read_text())
+
+    result = call(str(tmp_path), task_id)
+
+    after = yaml.safe_load(path.read_text())
+    assert after["status"] == status
+    if "amendment_count" in result:
+        assert result["ok"] is True, result
+    else:
+        assert result["ok"] is False, result
+        assert after == before
+
+
+@pytest.mark.parametrize("actor", [OPERATOR_ACTOR, "dev"])
+def test_unparking_to_parked_is_refused_and_writes_nothing(tmp_path, actor):
+    """A hand-written `parked_from: parked` reported ok and wrote an Unparked entry."""
+    task_id = make_task(tmp_path)["task_id"]
+    assert park_task_handler(task_id, actor=OPERATOR_ACTOR, queue_dir=str(tmp_path))["ok"]
+    path = next(tmp_path.glob("*.yml"))
+    data = yaml.safe_load(path.read_text())
+    data["parked_from"] = "parked"
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+    before = path.read_text()
+
+    restore = unpark_task_handler(
+        task_id, actor=actor, queue_dir=str(tmp_path), enforce_ownership=True
+    )
+    explicit = unpark_task_handler(
+        task_id, actor=OPERATOR_ACTOR, status="parked", queue_dir=str(tmp_path)
+    )
+
+    assert restore["ok"] is False, restore
+    assert explicit["ok"] is False, explicit
+    assert path.read_text() == before
+
+
+def test_a_valid_ttl_still_ages_a_finished_record_out(tmp_path):
+    """Control: the guard only spares unusable values, not every terminal record."""
+    bad = _plant_ttl(tmp_path, 1)
+    path = next(tmp_path.glob("*.yml"))
+    data = yaml.safe_load(path.read_text())
+    data["created"] = datetime.now(UTC) - timedelta(days=3)
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+
+    assert bad not in {t["id"] for t in list_tasks_handler(queue_dir=str(tmp_path))}
 
 
 # ---------------------------------------------------------------------------

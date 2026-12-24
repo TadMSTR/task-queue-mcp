@@ -693,3 +693,64 @@ def test_a_slow_list_does_not_block_other_requests(env, monkeypatch):
     assert summary.json()["total"] == 1
     assert listed.status_code == 200
     assert released == [True], "the summary only ran after the list's handler timed out"
+
+
+# ── read path survives a bad record (code-review 7df67658ab479588) ──────
+
+
+@pytest.mark.parametrize(
+    "extra", ["2026-12-24: note", "result:\n  2026-12-24 10:00:00: note"], ids=["top", "nested"]
+)
+def test_a_date_key_on_disk_does_not_break_the_http_reads(env, client, extra):
+    """json.dumps refused a date-typed key, so one such record made every page a 500."""
+    _, tmp_path = env
+    healthy = _seed_result(tmp_path)["task_id"]
+    r = _seed_result(tmp_path)
+    path = tmp_path / r["filename"]
+    data = yaml.safe_load(path.read_text())
+    data.pop("result", None)
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False) + extra + "\n")
+
+    listing = client.get("/tasks", headers=AUTH)
+    one = client.get(f"/tasks/{r['task_id']}", headers=AUTH)
+
+    assert listing.status_code == 200, listing.text
+    assert {t["id"] for t in listing.json()["tasks"]} == {healthy, r["task_id"]}
+    assert one.status_code == 200, one.text
+    assert "2026-12-24" in one.text
+
+
+def test_a_record_the_page_cannot_encode_drops_out_alone(env, client, monkeypatch):
+    """The page encode's per-record catch: one unencodable record, not a 500."""
+    srv, tmp_path = env
+    healthy = _seed_result(tmp_path)["task_id"]
+    bad = _seed_result(tmp_path)["task_id"]
+    real = srv._jsonable
+
+    def jsonable(value):
+        if isinstance(value, dict) and value.get("id") == bad:
+            raise RecursionError("a shape nobody listed")
+        return real(value)
+
+    monkeypatch.setattr(srv, "_jsonable", jsonable)
+    resp = client.get("/tasks", headers=AUTH)
+
+    assert resp.status_code == 200, resp.text
+    assert {t["id"] for t in resp.json()["tasks"]} == {healthy}
+    assert resp.json()["count"] == 1
+
+
+def test_list_tasks_survives_an_overflowing_ttl_on_disk(env, client):
+    """One planted ttl_days: 999999999 used to turn every GET /tasks into a 500."""
+    _, tmp_path = env
+    r = _seed_result(tmp_path)
+    path = tmp_path / r["filename"]
+    data = yaml.safe_load(path.read_text())
+    data["status"] = "completed"
+    data["ttl_days"] = 999999999
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+
+    resp = client.get("/tasks", headers=AUTH)
+
+    assert resp.status_code == 200, resp.text
+    assert r["task_id"] in {t["id"] for t in resp.json()["tasks"]}

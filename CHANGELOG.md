@@ -4,6 +4,59 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-24
+
+### Fixed
+
+- **A lost `unpark_task` race no longer reaches the operator's transitions**
+  (code-review `6aad9c5f0927f2a4`). `unpark_task_handler` checked that the task was parked,
+  and chose its target, from a read taken before the write lock. If a concurrent unpark had
+  already restored the task, the agent-path check (which ran only while the task was still
+  parked) did not fire, and the stale target went through the operator rules. An agent could
+  land `approved` (on a task the operator had parked from `pending-approval`), `cancelled`,
+  `routing-failed` or `submitted`. `set_task_status_handler` takes two new keyword-only
+  arguments, `require_current` and `restore_parked_from`, and both are resolved from the
+  record read under the lock. The losing unpark is now refused with `task is not parked`, on
+  the operator path too, so it writes no second transition. The `SECURITY[accepted]` note on
+  this race is retired.
+- **`ttl_days` is bounded, and one bad record can no longer break `list_tasks`**
+  (code-review `7df67658ab479588`). `submit_task` accepted any `ttl_days` of 1 or more. A
+  value large enough to overflow `created + timedelta(days=ttl_days)` on one terminal record
+  made every `list_tasks` raise, and every `GET /tasks` return 500. `submit_task` now takes an
+  integer from 1 to `TTL_DAYS_MAX` (365), and refuses `bool`. On the read path, a record whose
+  `ttl_days` is not a usable day count (it can be written to disk by other writers) is listed
+  as not expired, with a warning naming the task (the value cut to 64 characters), instead of
+  failing the listing. A naive `created` timestamp on such a record is read as UTC in the TTL
+  check and the listing sort, where it used to raise `TypeError` the same way, and a record
+  whose `status` is a list or mapping stays listed (it never ages out or matches a status
+  filter) instead of raising. A record with a non-string key (YAML reads `1:`, `true:` and
+  `null:` as int, bool and None) no longer makes every MCP listing, and every write to it,
+  raise `AttributeError`. A list or mapping `parked_from`, or a non-string `status` argument,
+  is refused as an invalid status instead of raising `TypeError`, with the echoed value cut
+  to 64 characters.
+- **The HTTP read API encodes records as the MCP transport does.** `GET /tasks` and
+  `GET /tasks/{id}` encoded with `json.dumps`, which refuses a date-typed mapping key (YAML
+  reads `2026-12-24:` as a date) at any depth, so one such record made every page that held it
+  return 500. Both now encode through `pydantic_core`, which writes keys as strings. The
+  listing also has a per-record catch, in the filter and in the page encode: a record that
+  raises on a shape no guard names, or can't be encoded (a YAML alias that refers to itself
+  failed the encode of the whole MCP `list_tasks` result), is left out with a warning naming
+  its file, and `count` leaves it out too, instead of failing the whole listing.
+- **A list or mapping `status` on disk no longer makes the write tools raise.**
+  `set_task_status`, `park_task`, `update_task` and `amend_task` raised `TypeError` at their
+  terminal-status check, so the `allow_override` repair path for a mis-written status was
+  never reached for this shape. A non-string stored status is now read as an unknown status:
+  the repair path takes it, transitions are refused, and an amendment is appended.
+- **Unparking to `parked` is refused.** A target equal to the current status (a hand-written
+  `parked_from: parked`, or an explicit `status="parked"`) reported `ok` and wrote an
+  "Unparked" history entry with the task still parked.
+
+### Tests
+
+- `park_task` and `unpark_task` are pinned to `bind_actor` (code-review `ea1d2806b23e4af5`):
+  an agent passing `actor="operator"` is refused, and the task is not moved. Replacing
+  `bind_actor(actor)` with `True, actor` in either tool now fails the suite.
+
 ## [0.19.0] - 2026-12-17
 
 ### Added
