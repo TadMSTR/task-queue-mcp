@@ -1570,9 +1570,15 @@ def _matching_tasks(
         # finished work. A dead letter is unfinished work with no route, and a clock must
         # not be what hides it.
         created = task.get("created")
+        # A status written to disk as a list or mapping is unhashable, and a set lookup on
+        # it raised TypeError for the whole listing. Such a record never ages out and never
+        # matches a status filter, so it stays visible in the unfiltered view.
+        status = task.get("status")
+        status_is_str = isinstance(status, str)
         if (
             task.get("_location") != LOCATION_DEAD_LETTER
-            and task.get("status") not in NON_TERMINAL_STATUSES
+            and status_is_str
+            and status not in NON_TERMINAL_STATUSES
             and created
             and isinstance(created, datetime)
             and _past_ttl(task, created, now)
@@ -1583,7 +1589,7 @@ def _matching_tasks(
             continue
         if source_agent and task.get("source_agent") != source_agent:
             continue
-        if status_filter and task.get("status") not in status_filter:
+        if status_filter and (not status_is_str or status not in status_filter):
             continue
         if task_type and task.get("task_type") != task_type:
             continue

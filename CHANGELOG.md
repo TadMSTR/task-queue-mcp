@@ -27,7 +27,9 @@ All notable changes to this project will be documented in this file.
   `ttl_days` is not a usable day count (it can be written to disk by other writers) is listed
   as not expired, with a warning naming the task (the value cut to 64 characters), instead of
   failing the listing. A naive `created` timestamp on such a record is read as UTC in the TTL
-  check and the listing sort, where it used to raise `TypeError` the same way.
+  check and the listing sort, where it used to raise `TypeError` the same way, and a record
+  whose `status` is a list or mapping stays listed (it never ages out or matches a status
+  filter) instead of raising.
 
 ### Tests
 

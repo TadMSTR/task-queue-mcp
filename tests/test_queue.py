@@ -824,6 +824,25 @@ def test_the_ttl_warning_does_not_log_an_unbounded_id(tmp_path, caplog):
     assert len(record.getMessage()) < 300
 
 
+@pytest.mark.parametrize("status", [["completed"], {"a": 1}])
+def test_an_unhashable_status_on_disk_does_not_break_the_listing(tmp_path, status):
+    """A list or mapping status raised TypeError in the TTL check and the status filter."""
+    healthy = make_task(tmp_path)["task_id"]
+    bad = _plant_ttl(tmp_path, 30)
+    path = next(p for p in tmp_path.glob("*.yml") if bad in p.read_text())
+    data = yaml.safe_load(path.read_text())
+    data["status"] = status
+    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+
+    listed = {t["id"] for t in list_tasks_handler(queue_dir=str(tmp_path))}
+    page = list_tasks_page_handler(queue_dir=str(tmp_path))
+    filtered = {t["id"] for t in list_tasks_handler(status="submitted", queue_dir=str(tmp_path))}
+
+    assert listed == {healthy, bad}
+    assert {t["id"] for t in page["tasks"]} == {healthy, bad}
+    assert filtered == {healthy}
+
+
 def test_a_valid_ttl_still_ages_a_finished_record_out(tmp_path):
     """Control: the guard only spares unusable values, not every terminal record."""
     bad = _plant_ttl(tmp_path, 1)
