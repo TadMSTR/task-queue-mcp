@@ -18,6 +18,9 @@ All notable changes to this project will be documented in this file.
   `workflow_mode`, and an audit's return still inherits its `audit_round`. A session that
   ends before closing its task now leaves it `in-progress`: the dispatcher's dead-run sweep
   marks it `failed` when the dispatcher launched that session, and otherwise it stays open.
+  `failed` is terminal, the operator's transitions included, so anything that requires the
+  task to end `completed` (a merge gate reading a build's audit task) refuses until it
+  accepts the swept state (vikunja#1824).
   Deploy the skills that close their own tasks before this image.
 
 ### Fixed
