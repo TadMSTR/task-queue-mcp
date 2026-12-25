@@ -29,6 +29,8 @@ All notable changes to this project will be documented in this file.
     SHA-pinned test dependency, stays hand-moved.
   - **`.github/CODEOWNERS`**: `* @TadMSTR`.
   - **`.gitignore`**: `*.key` and `*.pem` (repo standard B6).
+  - The new workflows use the same checkout (v4.3.1) and setup-python (v5.6.0) SHAs as
+    `ci.yml` and `release.yml`, one SHA per action, so Dependabot moves every copy together.
 
 ### Changed
 
