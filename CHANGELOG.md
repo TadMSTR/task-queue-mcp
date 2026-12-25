@@ -9,7 +9,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **Behaviour change for agents: `submit_task` no longer closes the task named in
-  `originating_task_id`** (#1797 (id 1880)). From v0.6.0, a return-shaped submit (parent
+  `originating_task_id`** (vikunja#1797). From v0.6.0, a return-shaped submit (parent
   `A → B`, new task `B → A`) closed an `approved` or `in-progress` parent as `completed`.
   That code (`_auto_close_originating_task`, `AUTO_CLOSE_FROM_STATUSES`) and the
   `auto_closed_task_id` response key are gone. The agent that holds a task closes it with
@@ -22,9 +22,9 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **A forward hand-off back to the build's requester no longer closes the build**
-  (#1013 (id 1096)). It had the return shape, so the auto-close closed the in-flight
+  (vikunja#1013). It had the return shape, so the auto-close closed the in-flight
   build task.
-- **The answering agent's close note and `output` land on the record** (#1756 (id 1839)).
+- **The answering agent's close note and `output` land on the record** (vikunja#1756).
   The auto-close always ran first, so the explicit close found the task already terminal
   and `result.output` stayed empty.
 
