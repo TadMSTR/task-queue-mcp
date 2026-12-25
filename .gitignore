@@ -21,3 +21,8 @@ core.*
 build/
 dist/
 *.egg-info/
+
+# Key material (repo standard B6). Nothing of this shape is tracked; a key or certificate
+# written into the checkout (a test cert, an exported deploy key) stays out of git.
+*.key
+*.pem

@@ -41,5 +41,9 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
 source = ["src"]
 
 [tool.coverage.report]
-fail_under = 80
+# Coverage floor. Measured 96.50% on 2026-12-24 (844 tests, Python 3.13,
+# `python -m pytest --cov=src` as ci.yml's test job runs it); the floor is that total
+# rounded down, raised from 80. Raise it when coverage rises. Lower it only with a dated
+# reason in this block.
+fail_under = 96
 show_missing = true
