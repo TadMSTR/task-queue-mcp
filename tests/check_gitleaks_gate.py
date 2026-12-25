@@ -73,8 +73,8 @@ CONFIG = REPO / ".gitleaks.toml"
 #
 # THE BODY MUST HAVE REAL ENTROPY. gitleaks 8.28.0 and later apply an entropy floor to
 # the github-pat rule: measured 2026-09-20 (loki-mcp), 'ghp_' + 'A'*36 scores 0.67 and is
-# NOT reported, while the string below scores 5.22 and is. The forge host's own
-# /usr/bin/gitleaks (`version is set by build process`) has no such floor, so a low-entropy
+# NOT reported, while the string below scores 5.22 and is. A distro-packaged
+# gitleaks (`version is set by build process`) had no such floor, so a low-entropy
 # value passed locally and the gate shipped inert there. Do not "simplify" this to a
 # repeated character, and do not substitute a vendor's published example key: gitleaks
 # allowlists several of those by default and the probe would pass for the wrong reason.
@@ -83,9 +83,10 @@ PLANTED = "ghp_" + "x9Kq2mVb7TzR4nJ8pLw3sYd6HgF5cQa1BeN0"
 # --- Repo-specific -----------------------------------------------------------------------
 
 # Values .gitleaks.toml exempts under tests/, each assembled at runtime like PLANTED.
-# None here: the full history scans clean on the default rules with no fixture allowlist
-# (2026-12-16). Adding a fixture allowlist means adding its values here; check_config
-# fails until you do, and each one is then planted where it must NOT be exempt.
+# None here: this repo's full history scans clean on the default rules with no fixture
+# allowlist (measured on this repo, 2026-12-24). Adding a fixture allowlist means adding
+# its values here; check_config fails until you do, and each one is then planted where it
+# must NOT be exempt.
 LISTED_FIXTURES: tuple[str, ...] = ()
 
 # A credential that reached history is rotated first, then recorded in .gitleaks.toml as a
@@ -617,7 +618,7 @@ def check_suppressions() -> list[str]:
     fingerprint is in a root .gitleaksignore, read with no flag (both measured with 8.30.1).
     Either is written into the content the gate scans, so a PR could silence its own
     finding. Neither is used here today, so any is a failure: one added later is seen and
-    reviewed, instead of suppressing quietly (KB SC-68; githost-mcp F-01, #1728).
+    reviewed, instead of suppressing quietly (vikunja#1728).
 
     A .gitattributes that makes git diff a path as binary is not refused here: --text in
     the scan reads those paths anyway, and a plant under each attribute proves it. The
