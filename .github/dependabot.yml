@@ -1,0 +1,74 @@
+# Dependabot configuration (repo standard F1, F10, F14).
+#
+# This repo publishes ghcr.io/tadmstr/task-queue-mcp from release.yml, so everything that
+# ships in that image is watched: the Python ranges, the Dockerfile base image, and the
+# SHA-pinned actions that build and attest it.
+#
+# `pip`, NOT `uv`. There is no lockfile here: the image installs requirements.txt and CI
+# installs pyproject.toml, both as ranges. The pip ecosystem reads both files. With ranges
+# and no lock it proposes security updates and range bumps, not routine patch moves; a
+# committed lock that the image installs from is a separate change, with its own release.
+#
+# Majors are ignored for every ecosystem. A semver-major bump is a reading task, not a merge
+# task, and fastmcp is capped below 4 in pyproject.toml for that reason. To take a major, do it
+# by hand and read the upstream changelog.
+version: 2
+
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # Explicit, and sized to this repo: one PR per runtime package (fastmcp, pyyaml; each
+    # appears in both requirements.txt and pyproject.toml, and one PR moves both) plus one
+    # for the dev-tools group. At the default cap Dependabot does not queue the next bump,
+    # it silently holds it back (vikunja#932, vikunja#937). Re-count when a package is added.
+    open-pull-requests-limit: 3
+    # By name, not `dependency-type: development`: that type does not match packages in
+    # [project.optional-dependencies], which is where `dev` lives. Add a tool here when you
+    # add it to the extra.
+    groups:
+      dev-tools:
+        patterns: ["pytest", "pytest-cov", "ruff"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # agent-bus is a test-only dependency pinned by commit SHA, moved by hand in step with
+      # an agent-bus release (pyproject.toml says which). It is not a PyPI package.
+      - dependency-name: "agent-bus"
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # One Dockerfile, one base image.
+    open-pull-requests-limit: 1
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # Explicit, and sized to this repo: 6 distinct actions across .github/workflows/
+    # (2026-12-24: checkout, setup-python, attest-build-provenance, upload-artifact,
+    # codeql-action, scorecard-action), with codeql-action's init, analyze and upload-sarif
+    # counted once because they are grouped below. That is the most open PRs this ecosystem
+    # can need. Re-count when a workflow adds an action.
+    open-pull-requests-limit: 6
+    # codeql-action is a monorepo. init, analyze and upload-sarif must move to the same SHA
+    # together, or CodeQL aborts with a `neutral` conclusion (vikunja#930, vikunja#936).
+    #
+    # The group is repeated for security updates ON PURPOSE. A group without `applies-to`
+    # covers version updates only, so a single group leaves the security channel able to
+    # split the same set. Narrow, not `*`: one bad action should not hold every other bump.
+    groups:
+      codeql-action:
+        patterns: ["github/codeql-action*"]
+      codeql-action-security:
+        applies-to: security-updates
+        patterns: ["github/codeql-action*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

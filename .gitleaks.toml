@@ -1,0 +1,12 @@
+title = "task-queue-mcp gitleaks config"
+
+# LOAD-BEARING. A .gitleaks.toml with no [[rules]] and no [extend] is a complete config
+# with zero rules: every scan that reads it reports "no leaks found". This key keeps
+# gitleaks' default rules, which is all this repo uses.
+[extend]
+useDefault = true
+
+# No allowlist. The full history scans clean on the default rules (gitleaks 8.30.1,
+# 2026-12-24), so nothing needs exempting. A credential-shaped test fixture added later is
+# reported like a real one: exempt it only by its exact value, in the form
+# tests/check_gitleaks_gate.py accepts, and list the value there.
