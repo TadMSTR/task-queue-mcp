@@ -121,14 +121,6 @@ PARKED_FROM_KEY = "parked_from"
 # manifest-grant audit; vikunja#1135).
 AGENT_PARK_REFUSED_FROM = {"submitted", "pending-approval", "routing-failed"}
 
-# Statuses the submit-time auto-close (_auto_close_originating_task) may fire from.
-# Deliberately narrower than "any non-terminal": `completed` is only reachable from
-# `in-progress`, and each remaining non-terminal status is one the auto-close must not
-# sweep — `parked` is a deliberate operator pause that closing would defeat,
-# `submitted`/`pending-approval` have not been approved yet, and `routing-failed` is still
-# being retried by the dispatcher.
-AUTO_CLOSE_FROM_STATUSES = {"approved", "in-progress"}
-
 # amend_task bounds. More than one or two amendments on a task is a signal to cancel and
 # re-queue rather than accrete — these are a backstop, not a budget.
 MAX_AMENDMENTS = 10
@@ -652,8 +644,8 @@ def _pre_audit_error(
         return "pre_audit requires audit_round"
     if handoff_seq is None:
         return "pre_audit requires handoff_seq"
-    # A fixer is not a return. With a parent, the submit-time auto-close and the round
-    # ledger's return matching would both read it as one.
+    # A fixer is not a return. With a parent, the round ledger's return matching would
+    # read it as one.
     if originating_task_id is not None:
         return "pre_audit must not carry originating_task_id"
     # An approval gate on a self-addressed fixer is a stall, not a control.
@@ -798,15 +790,16 @@ def _inherited_audit_round(
 
     Copied only when the originating task is an audit type with a valid round and the same
     build_name, so a round can't leak across builds or come from a non-audit parent, and
-    only when the new task is that audit's *return*: the same return shape the auto-close
-    checks (parent.target_agent == new.source_agent and parent.source_agent ==
-    new.target_agent), and not itself an audit type. `originating_task_id` is overloaded
-    (see _auto_close_originating_task), so without the shape a forward task that cites the
-    audit (a deploy task to sysadmin, say) or a round-N+1 audit request that omits its own
-    round would be stamped with round N. Audit F-02, audit-workflow-2026-11 p1. The
-    record on disk is the only source: an audit_round the caller passes on a non-audit task
-    is still refused upstream. Never raises. A missing parent or an unreadable queue means
-    the task is created without the field, never that the submit fails.
+    only when the new task is that audit's *return*: the return shape (parent.target_agent
+    == new.source_agent and parent.source_agent == new.target_agent), and not itself an
+    audit type. `originating_task_id` is overloaded: it names the parent of a forward
+    request as much as the request a return answers. So without the shape a forward task
+    that cites the audit (a deploy task to sysadmin, say) or a round-N+1 audit request that
+    omits its own round would be stamped with round N. Audit F-02, audit-workflow-2026-11
+    p1. The record on disk is the only source: an audit_round the caller passes on a
+    non-audit task is still refused upstream. Never raises. A missing parent or an
+    unreadable queue means the task is created without the field, never that the submit
+    fails.
     """
     # The whole read is guarded, not just the lookup: the record is YAML any direct writer
     # can produce, so a list-valued task_type (unhashable, raises on `in`) must not fail the
@@ -844,8 +837,8 @@ def _dedupe_key_error(dedupe_key, task_type: str, originating_task_id: str | Non
         )
     if task_type in DEDUPE_REFUSED_TASK_TYPES:
         return f"dedupe_key is not allowed on task_type {task_type!r}"
-    # An absorbed submit writes no task, so the auto-close of its parent would never run
-    # and the parent would stay open.
+    # An absorbed submit writes no task, so the link to its parent (and what it inherits
+    # from it) would be silently dropped.
     if originating_task_id is not None:
         return "dedupe_key must not be combined with originating_task_id"
     return None
@@ -1431,7 +1424,7 @@ def _create_task(
 
     # A self-terminal type is recorded and closed in the same write. The `submitted` entry
     # is kept and a `completed` entry appended rather than writing `completed` alone, for
-    # the same reason the auto-close walks approved → in-progress → completed instead of
+    # the same reason a close walks approved → in-progress → completed instead of
     # teleporting: the history should read as something that happened, not as a task that
     # sprang into existence finished.
     #
@@ -1522,19 +1515,6 @@ def _create_task(
             target_agent,
             summary,
         )
-
-    # Fail-safe close of the parent request task. Runs after the write, and cannot fail it.
-    if originating_task_id is not None:
-        closed = _auto_close_originating_task(
-            originating_task_id=originating_task_id,
-            source_agent=source_agent,
-            target_agent=target_agent,
-            new_task_id=task_id,
-            queue_dir=queue_dir,
-            new_task_summary=summary,
-        )
-        if closed:
-            result["auto_closed_task_id"] = closed
 
     return result
 
@@ -1930,141 +1910,6 @@ def update_task_handler(
         f" on_behalf_of={on_behalf_of}" if on_behalf_of else "",
     )
     return {"ok": True, "task_id": task_id}
-
-
-def _auto_close_originating_task(
-    originating_task_id: str,
-    source_agent: str,
-    target_agent: str,
-    new_task_id: str,
-    queue_dir: str,
-    new_task_summary: str = "",
-) -> str | None:
-    """
-    Fail-safe: close a request task when its return task is submitted.
-
-    The problem it solves: the agent that does the work is not the agent that closes the
-    record of it. A build agent submits an audit request targeting `security`; security
-    files the audit and submits a return task; nobody closes the request, because the build
-    agent is not its target agent and may not update it. 14 audit tasks accumulated that way
-    between 2026-07-19 and 2026-08-15.
-
-    Fires only on the *return shape*: the new task must be addressed back to whoever asked.
-
-        parent.target_agent == new.source_agent    # I did the parent's work
-        parent.source_agent == new.target_agent    # and I am answering the asker
-
-    BOTH are required, and the second one is not optional bookkeeping — it is the fix for a
-    bug this feature shipped with. `originating_task_id` is overloaded: it means "inherit
-    workflow_mode from this parent" on a *forward* request as much as "this is the return
-    for that request" on a return. `shared-build-pre-audit` Step 4 has always told the build
-    agent to pass its own build task when submitting the audit request, purely for
-    workflow_mode inheritance. Under the first condition alone that looks identical to a
-    return — parent build task targets developer, developer submits — so the very first
-    audit request filed after v0.6.0 shipped auto-closed its own in-flight build task, and
-    terminal tasks are immutable, so it could not be reopened. (2026-08-16, live.)
-
-    Checking the pair distinguishes them: a genuine return is symmetric (audit task
-    developer→security, return security→developer), while a forward request is not
-    (build task research→developer, request developer→security — `research != security`).
-
-    The first condition is also what keeps this from being a cross-agent close primitive —
-    agent A naming agent B's task as its parent must not close it. It is checked here
-    explicitly rather than relying on update_task_handler's ownership check, which also
-    admits OPERATOR_ACTOR: a caller submitting as source_agent="operator" would otherwise be
-    able to close anyone's task.
-
-    Deliberately narrower than "any non-terminal parent" (see AUTO_CLOSE_FROM_STATUSES).
-
-    Returns the parent's id if it was closed, else None. Never raises — the auto-close is a
-    convenience, and a failure here must not fail the submit that triggered it.
-    """
-    try:
-        parent = _find_task(queue_dir, originating_task_id, include_archived=True)
-
-        if parent is None:
-            logger.warning(
-                "auto-close skipped: originating task %s not found", originating_task_id[:8]
-            )
-            return None
-        if parent.get("_location") == LOCATION_ARCHIVE:
-            return None
-
-        parent_status = parent.get("status")
-        if parent_status not in AUTO_CLOSE_FROM_STATUSES:
-            return None
-
-        # The return shape, both halves. See the docstring — dropping the second check is
-        # what closed an in-flight build task on 2026-08-16.
-        if parent.get("target_agent") != source_agent:
-            return None
-        if parent.get("source_agent") != target_agent:
-            logger.info(
-                "auto-close skipped: %s is a forward request, not a return "
-                "(parent asked by %r, this task is addressed to %r)",
-                originating_task_id[:8],
-                parent.get("source_agent"),
-                target_agent,
-            )
-            return None
-
-        # Carry the return task's summary into the note. The auto-close always wins the
-        # race against the answering agent's own explicit close — it fires during
-        # submit_task of the return task, which necessarily precedes that call — so this
-        # note is what the history actually ends up recording, and the agent's own wording
-        # never lands. Without the summary the trail reads "auto-closed: return task
-        # <uuid> submitted", which says a reply happened but not what it said.
-        note = f"auto-closed: return task {new_task_id} submitted"
-        if new_task_summary:
-            note = f"{note} — {new_task_summary}"
-
-        # Walk approved → in-progress first. `completed` is only reachable from
-        # `in-progress` (VALID_TRANSITIONS), and going through the real transition rather
-        # than writing the status directly keeps the history legible: the record shows the
-        # task was claimed and then closed, not teleported.
-        if parent_status == "approved":
-            claim = update_task_handler(
-                task_id=originating_task_id,
-                status="in-progress",
-                actor=source_agent,
-                note=note,
-                queue_dir=queue_dir,
-            )
-            if not claim.get("ok"):
-                logger.warning(
-                    "auto-close skipped: could not claim %s — %s",
-                    originating_task_id[:8],
-                    claim.get("error"),
-                )
-                return None
-
-        result = update_task_handler(
-            task_id=originating_task_id,
-            status="completed",
-            actor=source_agent,
-            note=note,
-            queue_dir=queue_dir,
-        )
-        if not result.get("ok"):
-            logger.warning(
-                "auto-close failed for %s — %s", originating_task_id[:8], result.get("error")
-            )
-            return None
-
-        logger.info(
-            "task.auto_close id=%s actor=%s trigger=%s",
-            originating_task_id[:8],
-            source_agent,
-            new_task_id[:8],
-        )
-        return originating_task_id
-    except Exception:
-        logger.warning(
-            "auto-close raised for originating task %s — submit unaffected",
-            originating_task_id[:8],
-            exc_info=True,
-        )
-        return None
 
 
 def set_task_status_handler(

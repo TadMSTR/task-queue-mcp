@@ -137,9 +137,8 @@ def submit_task(
       start a headless chain once and let the rest of it run itself.
     context_refs: list of absolute paths relevant to this task
     originating_task_id: UUID of the parent task. The dispatcher inherits its
-      workflow_mode, and if that parent targets you and is approved or in-progress it is
-      auto-closed as completed — submitting the return task IS closing the request. This
-      still holds for `notify`: a notification closes the request it answers.
+      workflow_mode, and a return of an audit type inherits its audit_round (below). It
+      never changes the parent's status: close your own task with `update_task`.
     build_name: optional. The build this task belongs to (letters, digits, '_', '-'; no
       dots or slashes). Build steps and audit rounds are joined on it.
     audit_round: optional, 1-20, only for task_type audit, ticket_audit or pre_audit (where
@@ -178,14 +177,14 @@ def submit_task(
       other identity, task type or parent is refused.
     source_agent must be your own authenticated identity; you cannot file a task as
       another agent.
-    Returns: {ok, task_id, filename} on success, plus auto_closed_task_id when a parent was
-    closed and status/self_terminal for a self-terminal type; or {ok: false, error} on
-    failure. With dedupe_key: {ok, task_id, filename, absorbed: false} when a task was
-    created, {ok, task_id, absorbed: true, absorbed_count} when it was absorbed.
+    Returns: {ok, task_id, filename} on success, plus status/self_terminal for a
+    self-terminal type; or {ok: false, error} on failure. With dedupe_key: {ok, task_id,
+    filename, absorbed: false} when a task was created, {ok, task_id, absorbed: true,
+    absorbed_count} when it was absorbed.
     """
-    # source_agent is an identity claim, not just a label — the submit-time auto-close
-    # decides the return shape from it, so spoofing it is a route to terminally closing
-    # another agent's task without ever calling update_task.
+    # source_agent is an identity claim, not just a label — audit_round inheritance decides
+    # the return shape from it, audit_outcome is security's alone and dedupe_key matches
+    # only the caller's own tasks, so a spoofed one would borrow another agent's standing.
     ok, source_agent = bind_actor(source_agent)
     if not ok:
         return {"ok": False, "error": source_agent}

@@ -44,7 +44,7 @@ submit_task(
     context_refs=["/srv/agents/build-plans/qmd/plan.md"],  # absolute paths only
     ttl_days=30,  # 1-365 (default: 30)
     workflow_mode="semi-auto",  # semi-auto | auto | manual-then-auto (default: semi-auto)
-    originating_task_id=None,  # UUID of the parent task, if this is a return task
+    originating_task_id=None,  # UUID of the parent task (links and inherits; never closes it)
     build_name=None,  # optional: the build this task belongs to ([A-Za-z0-9_-], ≤128)
     audit_round=None,  # optional, 1-20, audit / ticket_audit / pre_audit (a return inherits it)
     handoff_seq=None,  # 0-2, pre_audit only (and required there)
@@ -58,7 +58,7 @@ submit_task(
 
 #### A return inherits `audit_round` (since v0.15.0)
 
-A security return is `task_type: build`, so it can't carry `audit_round` itself. Instead it inherits one: when `originating_task_id` names an `audit` or `ticket_audit` task with a valid `audit_round`, the new task has the same `build_name`, and the new task is that audit's return, the round is copied onto the new task. "Return" is the shape the auto-close checks: the new task's source is the audit's target and its target is the audit's source, and it is not itself an `audit`/`ticket_audit` task. So a forward task that cites the audit (a deploy task to sysadmin, say), or a round-N+1 audit request that leaves out its round, inherits nothing. The value comes from the stored parent, never from the caller, and `audit_round` passed on a non-audit type is still refused. A return with no `build_name` never inherits, and an `audit`/`ticket_audit` task that passes its own round keeps it. The parent is looked up in the queue and the archive. If it is missing, malformed, or the lookup fails, the task is created without the field. The lifecycle events for the task carry the inherited round like any other.
+A security return is `task_type: build`, so it can't carry `audit_round` itself. Instead it inherits one: when `originating_task_id` names an `audit` or `ticket_audit` task with a valid `audit_round`, the new task has the same `build_name`, and the new task is that audit's return, the round is copied onto the new task. "Return" is the return shape: the new task's source is the audit's target and its target is the audit's source, and it is not itself an `audit`/`ticket_audit` task. So a forward task that cites the audit (a deploy task to sysadmin, say), or a round-N+1 audit request that leaves out its round, inherits nothing. The value comes from the stored parent, never from the caller, and `audit_round` passed on a non-audit type is still refused. A return with no `build_name` never inherits, and an `audit`/`ticket_audit` task that passes its own round keeps it. The parent is looked up in the queue and the archive. If it is missing, malformed, or the lookup fails, the task is created without the field. The lifecycle events for the task carry the inherited round like any other.
 
 #### `audit_outcome`: the structured result on a security return (since v0.19.0)
 
@@ -93,7 +93,7 @@ A build agent queues a `pre_audit` task to itself when a build finishes, and the
 | `build_name` is present | the path is built from it |
 | `audit_round` is present, 1-20 | the round in the path |
 | `handoff_seq` is present, 0-2 | the `h<k>` in the path: 0 is the first session, 1 and 2 are relays |
-| no `originating_task_id` | a fixer is not a return; the auto-close and the round ledger would read it as one |
+| no `originating_task_id` | a fixer is not a return; the round ledger would read it as one |
 | `requires_approval` is false | an approval gate on a self-addressed fixer is a stall |
 
 `handoff_seq` is refused on every other type. `source_agent` is bound to the caller's bearer token, so the first rule means an agent cannot queue a fixer for another agent. That binding holds against mistakes and prompt injection, not against a process running as the same uid that reads another agent's token: every agent except steward runs as one uid. The dispatcher re-checks every rule, because a queue file can be written without going through this server.
@@ -135,7 +135,7 @@ submit_task(..., dedupe_key="dependabot:tadmstr/agent-bus")
 | a repeat whose `risk_level` ranks above the open task's, or that sets `requires_approval` when the task did not, or did but is already `approved` or `parked`, is not absorbed: it creates a new task. The open task stays open, so later repeats with the stricter posture go to the new task and repeats with the old posture still go to the old one | the dispatcher decides approval once, on the submitted record. Absorbing would put text that asked for approval in front of an agent without it. A `requires_approval` repeat is absorbed only at `submitted` or `pending-approval`, before any approval has been given. The approval still to come does not review its text: the dispatcher's approval notice and the operator panel don't show `dedupe.recent`, and at `pending-approval` only the first absorb, or one that raises the priority, emits an event (at `submitted`, only a priority raise). The approval covers the original description, nothing more |
 | only `submitted`, `approved`, `pending-approval` and `parked` tasks absorb | nobody has started them. An `in-progress` task never absorbs: its agent may already have read the state, so the submit creates a new task, and that one takes the later repeats. Terminal and `routing-failed` tasks never absorb, nor do archived or dead-lettered records |
 | refused on `notify`, `audit`, `ticket_audit` and `pre_audit` | a merge would corrupt their lifecycle: finished on write, one audit round, one handoff file |
-| refused with `originating_task_id` | an absorbed submit writes no task, so the parent's auto-close would never run |
+| refused with `originating_task_id` | an absorbed submit writes no task, so the link to the parent, and what it inherits, would be dropped |
 | an open task with the key but a different `task_type` is an error | one key names one kind of work |
 
 An absorb leaves the task's status, history, summary and `payload.description` unchanged
@@ -171,33 +171,13 @@ wins and the submit creates a new task.
 
 Use `notify` for "here is a result, nothing to do" — a verdict, an outcome, an FYI. Do **not** use it to ask for work: a `notify` task is never `approved`, so it never appears in the `list_tasks(status="approved")` sweep agents use as a work list, and a request filed that way vanishes without an error. It remains visible to an unfiltered `list_tasks` until its TTL — readable, not assignable.
 
-Submitting a `notify` still auto-closes the request it answers via `originating_task_id`, exactly as any other return task does — see [Auto-close](#auto-close-of-the-originating-task-since-v060) below.
+A `notify` that names a parent in `originating_task_id` closes only itself. The parent stays where it is, and its own target agent closes it (see below).
 
-#### Auto-close of the originating task (since v0.6.0)
+#### `originating_task_id` never changes the parent (since v0.21.0)
 
-Pass `originating_task_id` and the parent is closed as `completed` — **submitting the return task is what closes the request.** The response gains `auto_closed_task_id` when it fires.
+`originating_task_id` links a task to its parent. It does two things: the dispatcher inherits the parent's `workflow_mode`, and a return of an audit type inherits its `audit_round` (above). **It never changes the parent's status.** The agent that holds the parent closes it with `update_task`, with its own note and `output`.
 
-It fires only if all of these hold:
-
-| Condition | Why |
-|---|---|
-| the parent resolves, and is not archived | nothing to close otherwise |
-| `parent.target_agent == source_agent` | **the bound on the whole feature** — agent A must not be able to close agent B's task by naming it as a parent. Checked here explicitly rather than relying on `update_task`'s ownership check, which also admits `operator` |
-| `parent.source_agent == target_agent` | the other half of the **return shape** — you must be answering whoever asked. Without it a *forward* request looks identical to a return (see below) |
-| parent is at `approved` or `in-progress` | `parked` is an operator's deliberate pause; `submitted`/`pending-approval` are not approved yet; `routing-failed` is still being retried by the dispatcher |
-
-**Why both halves (since v0.6.1).** `originating_task_id` is overloaded: on a return task it means "this answers that request", but on a *forward* request it means "inherit `workflow_mode` from this parent" — which is what a build agent passes when it files an audit request for its own in-flight build. Checking only the first condition cannot tell those apart, because the build task targets the build agent and the build agent is the submitter. v0.6.0 shipped with only the first check and closed a live in-flight build task within the hour.
-
-A genuine return is symmetric; a forward request is not:
-
-| | parent | new task | fires? |
-|---|---|---|---|
-| return | audit `developer → security` | `security → developer` | yes — both halves hold |
-| forward request | build `research → developer` | audit request `developer → security` | no — `research != security` |
-
-An `approved` parent is walked through `in-progress` first, so its history reads as claimed-then-closed rather than teleported.
-
-This is a **fail-safe, not the primary path**. Agents are still expected to close their own tasks explicitly — that puts the agent's own note in the history, where this writes only `auto-closed: return task <id> submitted`. Any failure inside the auto-close is logged at warning level and the submit returns normally; it can never fail the submit it is a side effect of.
+From v0.6.0 to v0.20.0, a return-shaped submit (parent `A → B`, new task `B → A`) closed an `approved` or `in-progress` parent as `completed`, and the response carried `auto_closed_task_id`. It was a backstop from before every skill closed its own tasks. It always beat the agent's own close, so the agent's note and `output` never landed, and it closed forward tasks that happened to have the same shape, such as a hand-off back to the build's requester. v0.21.0 removed it, and the response no longer has `auto_closed_task_id`. A session that ends before closing its task leaves it `in-progress`, and the dispatcher's dead-run sweep marks it `failed` with the run named.
 
 ### list_tasks
 
@@ -363,8 +343,8 @@ by agent manifests and the `requires_approval` field.
 check, and it is the one rule to keep in mind when wiring a new cross-agent workflow: the agent
 that submits a request cannot close it, because the request targets someone else. A request/return
 pair therefore needs the *receiving* agent to claim and close its own entry — two calls, since
-`completed` is only reachable from `in-progress`. The [auto-close](#auto-close-of-the-originating-task-since-v060)
-is the fail-safe for when it doesn't, not a substitute for it.
+`completed` is only reachable from `in-progress`. Since v0.21.0 nothing else closes it: see
+[`originating_task_id` never changes the parent](#originating_task_id-never-changes-the-parent-since-v0210).
 
 ## Lifecycle events (since v0.14.0)
 
@@ -664,7 +644,7 @@ The `operator` identity is reachable **only** from the HTTP control routes. A `T
 
 `actor` is **derived from the bearer token**, not taken from the caller. Passing a name that does not match the authenticated identity is refused rather than silently corrected — the wrong name in a call is a bug worth surfacing. Omitting it is fine; it is filled in from the token.
 
-This covers `source_agent` on `submit_task` too, which is an identity claim and not just a label: the submit-time auto-close decides whether to fire from `source_agent`/`target_agent`, so spoofing it would terminally close another agent's task without ever calling `update_task`.
+This covers `source_agent` on `submit_task` too, which is an identity claim and not just a label: `audit_round` inheritance reads the return shape from `source_agent`/`target_agent`, `audit_outcome` is security's alone, and `dedupe_key` matches only the caller's own tasks, so a spoofed `source_agent` would borrow another agent's standing.
 
 | Tool | Who may call it |
 |---|---|
@@ -678,7 +658,7 @@ This covers `source_agent` on `submit_task` too, which is an identity claim and 
 
 ## Task File Schema
 
-Tasks are YAML files in `~/.claude/task-queue/`, named `YYYYMMDD-HHMMSS-<uuid-prefix>.yml`. Two optional top-level fields were added in v0.14.0: `build_name` and `audit_round` (see `submit_task`). A third, `handoff_seq`, was added in v0.16.0 and appears only on `pre_audit` tasks. v0.17.0 added `dedupe_key` and the `dedupe` block (see `submit_task`). v0.18.0 added the `fixcheck` task type, with no new fields. v0.19.0 added `audit_outcome`, on security returns only. v0.20.0 caps `ttl_days` at 365 on submit, with no new fields. Records without them are unchanged. All writes are atomic (write to `.tmp`, then `os.rename()`). Per-task file locks via `fcntl.flock` (`.locks/`) prevent races between concurrent MCP calls. The dispatcher writes queue files directly and does not take them, so a dispatcher write can still race a write from this server. An absorb narrows that window by checking that the file is unchanged before it writes, and re-reading it if not.
+Tasks are YAML files in `~/.claude/task-queue/`, named `YYYYMMDD-HHMMSS-<uuid-prefix>.yml`. Two optional top-level fields were added in v0.14.0: `build_name` and `audit_round` (see `submit_task`). A third, `handoff_seq`, was added in v0.16.0 and appears only on `pre_audit` tasks. v0.17.0 added `dedupe_key` and the `dedupe` block (see `submit_task`). v0.18.0 added the `fixcheck` task type, with no new fields. v0.19.0 added `audit_outcome`, on security returns only. v0.20.0 caps `ttl_days` at 365 on submit, with no new fields. v0.21.0 adds no fields. Records without them are unchanged. All writes are atomic (write to `.tmp`, then `os.rename()`). Per-task file locks via `fcntl.flock` (`.locks/`) prevent races between concurrent MCP calls. The dispatcher writes queue files directly and does not take them, so a dispatcher write can still race a write from this server. An absorb narrows that window by checking that the file is unchanged before it writes, and re-reading it if not.
 
 For the full schema and lifecycle documentation, see the [homelab-agent component doc](https://github.com/TadMSTR/homelab-agent/blob/main/docs/components/agent/task-queue-mcp.md).
 
