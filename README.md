@@ -79,7 +79,7 @@ of these hold, and each refusal names the rule:
 The stored value always has all three keys (`operator_hold: null` when not sent). Lifecycle
 events carry `finding_count`, `severity_max` and `operator_hold` as a boolean; the hold reason
 itself stays off the bus. A direct writer of the queue directory can still put any value on a
-record (#1193 (id 1276)), so the dispatcher validates the field again and holds on anything
+record (vikunja#1193), so the dispatcher validates the field again and holds on anything
 malformed.
 
 #### `pre_audit`: a build's fixer task (since v0.16.0)
@@ -198,6 +198,8 @@ list_tasks(
 
 **Terminal** tasks past their `ttl_days` are excluded. The dispatcher is authoritative for TTL archiving, but `list_tasks` filters finished records out proactively so agents don't act on stale items. `submit_task` takes `ttl_days` from 1 to 365 (since v0.20.0). A record written to disk by another writer with a `ttl_days` that is not a usable day count (not an integer, below 1, or large enough to overflow the date arithmetic) is listed as not expired, with a warning, rather than failing the whole listing.
 
+**One malformed record drops out alone (since v0.20.0).** The status filter, the public view of each record and the HTTP page encode each catch errors per record. A record that raises on a shape nothing else guards against, or that can't be encoded (a YAML alias that refers to itself is one), is left out of `list_tasks` and `GET /tasks` with a warning naming its file, and `count` leaves it out too. Before this, one such record failed every listing that held it.
+
 Non-terminal tasks are **never** TTL-filtered (since v0.8.1, vikunja#395). Open work used to vanish from listings after `ttl_days` while still sitting on disk waiting for someone — a blind spot rather than a guard, and one that had already caused a queue sweep to find 17 stranded tasks where this tool reported 13. Nothing that is still someone's responsibility should be hidden by a clock: an agent handed a stale open task can judge it, whereas nobody can act on a task they cannot see.
 
 **Parked tasks are exempt from the TTL filter.** Parking is a deliberate "pause this, I'll come back to it" — a parked task quietly expiring out of the listing would defeat the point of the status.
@@ -276,6 +278,8 @@ Terminal tasks are immutable even for operators. Every operator change appends a
 
 **The repair path** exists because the queue directory has more than one writer. A record whose status is outside this server's vocabulary entirely — a historic `complete` typo, or a future dispatcher status not yet admitted here — is unreachable by every other branch and would otherwise be permanently stuck. Repair only ever moves a task *out of* an invalid status; the target must still be valid, and the history entry records `repaired_from`. `routing-failed` no longer needs this path — it's a first-class non-terminal status now (see above), reachable via the standard `cancelled`/`parked` rows or the plain override row.
 
+A `status` that is a list or mapping on disk is read as an unknown status by the write tools (since v0.20.0); they used to raise at their terminal-status check, so the repair path was never reached for that shape. `set_task_status` with `allow_override=True` and a note repairs it (history records `repaired_from`), other transitions are refused, and `amend_task` still appends.
+
 ### park_task / unpark_task
 
 ```python
@@ -291,6 +295,8 @@ Parking changes only the status — the YAML never moves. The task keeps appeari
 An agent may not. On the agent path an unpark only restores `parked_from`, and an agent cannot park a task that is `submitted`, `pending-approval` or `routing-failed`. Both rules exist so that park + unpark cannot carry a task across the approval gate: until v0.14.1 an agent could park its own unapproved task and unpark it to `approved`, or to `routing-failed`, which the dispatcher relaunches as already approved. The history note names whoever parked or unparked (`Parked by <actor>`).
 
 `unpark_task` checks that the task is parked, and reads `parked_from`, under the task's write lock (since v0.20.0). Of two unparks that race, the second finds the task already moved and is refused with `task is not parked`. Before that, the losing call carried a target from a stale read past the agent-path check.
+
+`unpark_task` also refuses a target equal to the current status (since v0.20.0): a hand-written `parked_from: parked`, or an explicit `status="parked"`, gets `task is already 'parked'` instead of an `ok` and an "Unparked" history entry on a task still parked.
 
 Park is for "not now, but don't lose this". A long-idle task is not necessarily neglect, and `parked` is the vocabulary that distinguishes a deliberate bookmark from something genuinely abandoned.
 
@@ -428,6 +434,8 @@ MCP tool calls write no `channel`, and records written before v0.11.0 are not re
 An unknown status, an unknown query parameter (a misspelt filter would otherwise return the unfiltered queue), a non-boolean flag, or a `limit` outside 1–1000 is a `400`. A limit above the ceiling is refused rather than clamped, so a client learns the cap exists.
 
 `GET /tasks/{id}` returns `{"ok": true, "task": {...}}`, `400` on a malformed id, `404` when no record has it. Timestamps are ISO 8601 strings, as on the MCP transport.
+
+Both routes encode records as the MCP transport does, through `pydantic_core`, which writes mapping keys as strings (since v0.20.0). They used `json.dumps` before, which refuses a date-typed key (YAML reads `2026-12-24:` as a date) at any depth, so one such record made every page that held it return `500`.
 
 **Read performance (since v0.13.0).** Task files are parsed with libyaml's `CSafeLoader`
 (the startup log names the loader in use). A lookup by id, for `get_task` and every
