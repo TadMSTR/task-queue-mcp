@@ -6,7 +6,6 @@ import pytest
 import yaml
 
 from src.tools.queue import (
-    AUTO_CLOSE_FROM_STATUSES,
     MAX_AMENDMENT_CHARS,
     MAX_AMENDMENTS,
     NON_TERMINAL_STATUSES,
@@ -1090,11 +1089,12 @@ def test_submit_originating_task_id_invalid_uuid_rejected(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# auto-close on return-task submission
+# A return-shaped submit never changes its parent (0.21.0)
 #
 # The scenario throughout: `developer` submits an audit request targeting `security`;
 # security files the audit and submits a return task naming the request as its parent.
-# Submitting the return task is what closes the request.
+# Until 0.21.0 that submit closed the request (the v0.6.0 auto-close). Now the
+# answering agent closes its own task with update_task, and the parent is only read.
 # ---------------------------------------------------------------------------
 
 
@@ -1116,128 +1116,10 @@ def _return_task(tmp_path, parent_id, source="security", target="developer") -> 
     )
 
 
-def test_auto_close_fires_on_return_task(tmp_path):
-    parent = _request_task(tmp_path)
-
-    child = _return_task(tmp_path, parent["task_id"])
-    assert child["ok"] is True
-    assert child["auto_closed_task_id"] == parent["task_id"]
-
-    closed = get_task_handler(parent["task_id"], queue_dir=str(tmp_path))
-    assert closed["status"] == "completed"
-    assert closed["result"]["completed_by"] == "security"
-    assert child["task_id"] in closed["history"][-1]["note"]
-
-
-def test_auto_close_walks_through_in_progress(tmp_path):
-    """approved → completed is not a legal transition; the history must show the claim."""
-    parent = _request_task(tmp_path)
-    _return_task(tmp_path, parent["task_id"])
-
-    closed = get_task_handler(parent["task_id"], queue_dir=str(tmp_path))
-    statuses = [h["status"] for h in closed["history"]]
-    assert statuses[-2:] == ["in-progress", "completed"]
-    assert all(h["actor"] == "security" for h in closed["history"][-2:])
-
-
-def test_auto_close_fires_from_in_progress(tmp_path):
-    """The agent claimed the task itself before working — no extra claim needed."""
-    parent = _request_task(tmp_path, status="in-progress")
-    child = _return_task(tmp_path, parent["task_id"])
-
-    assert child["auto_closed_task_id"] == parent["task_id"]
-    closed = get_task_handler(parent["task_id"], queue_dir=str(tmp_path))
-    assert closed["status"] == "completed"
-    assert [h["status"] for h in closed["history"]][-1] == "completed"
-
-
-def test_auto_close_does_not_fire_on_a_forward_request(tmp_path):
-    """
-    REGRESSION, and it happened live on 2026-08-16 rather than in a test.
-
-    `originating_task_id` is overloaded. On a *return* task it means "this answers that
-    request"; on a *forward* request it means "inherit workflow_mode from this parent", which
-    is exactly what shared-build-pre-audit Step 4 has always told the build agent to pass
-    when it files an audit request.
-
-    With only the parent.target_agent == source_agent check, the two are indistinguishable —
-    the build task targets developer and developer is the submitter — so the first audit
-    request filed after v0.6.0 shipped closed its own in-flight build task. Terminal tasks
-    are immutable, so it could not be reopened.
-
-    The pair of checks tells them apart: a return is symmetric, a forward request is not.
-    """
-    build = make_task(
-        tmp_path, source_agent="research", target_agent="developer", task_type="build"
-    )
-    set_task_status(tmp_path, build, "in-progress")
-
-    audit_request = make_task(
-        tmp_path,
-        source_agent="developer",
-        target_agent="security",  # NOT back to research, so not a return
-        task_type="audit",
-        originating_task_id=build["task_id"],
-    )
-
-    assert audit_request["ok"] is True
-    assert "auto_closed_task_id" not in audit_request
-    still_open = get_task_handler(build["task_id"], queue_dir=str(tmp_path))
-    assert still_open["status"] == "in-progress"
-
-
-def test_auto_close_requires_the_full_return_shape(tmp_path):
-    """Both halves, stated as a property rather than by example."""
-    parent = _request_task(tmp_path, source="developer", target="security")
-
-    # Right source, wrong addressee — answering someone who never asked.
-    wrong_addressee = make_task(
-        tmp_path,
-        source_agent="security",
-        target_agent="sysadmin",
-        originating_task_id=parent["task_id"],
-    )
-    assert "auto_closed_task_id" not in wrong_addressee
-    assert get_task_handler(parent["task_id"], queue_dir=str(tmp_path))["status"] == "approved"
-
-    # Both halves satisfied — fires.
-    proper_return = _return_task(tmp_path, parent["task_id"])
-    assert proper_return["auto_closed_task_id"] == parent["task_id"]
-
-
-def test_auto_close_does_not_fire_when_parent_targets_someone_else(tmp_path):
-    """
-    THE bound on this feature. Without it, any agent could close any open task by naming it
-    as the parent of a task it submits.
-    """
-    parent = _request_task(tmp_path, target="sysadmin")
-
-    child = _return_task(tmp_path, parent["task_id"], source="security")
-    assert child["ok"] is True
-    assert "auto_closed_task_id" not in child
-
-    untouched = get_task_handler(parent["task_id"], queue_dir=str(tmp_path))
-    assert untouched["status"] == "approved"
-
-
-def test_auto_close_does_not_fire_for_operator_source(tmp_path):
-    """
-    update_task_handler's ownership check also admits OPERATOR_ACTOR, so relying on it alone
-    would let a caller submitting as source_agent="operator" close anyone's task. The
-    explicit target_agent == source_agent check is what prevents that.
-    """
-    parent = _request_task(tmp_path, target="security")
-
-    child = _return_task(tmp_path, parent["task_id"], source=OPERATOR_ACTOR)
-    assert "auto_closed_task_id" not in child
-    assert get_task_handler(parent["task_id"], queue_dir=str(tmp_path))["status"] == "approved"
-
-
-def test_auto_close_does_not_fire_on_terminal_parent(tmp_path):
-    parent = _request_task(tmp_path, status="in-progress")
-    update_task_handler(
-        task_id=parent["task_id"], status="completed", actor="security", queue_dir=str(tmp_path)
-    )
+@pytest.mark.parametrize("status", ["approved", "in-progress"])
+def test_return_submit_leaves_the_parent_untouched(tmp_path, status):
+    """The two statuses the v0.6.0 auto-close fired from. Neither moves now."""
+    parent = _request_task(tmp_path, status=status)
     before = get_task_handler(parent["task_id"], queue_dir=str(tmp_path))
 
     child = _return_task(tmp_path, parent["task_id"])
@@ -1245,84 +1127,73 @@ def test_auto_close_does_not_fire_on_terminal_parent(tmp_path):
     assert "auto_closed_task_id" not in child
 
     after = get_task_handler(parent["task_id"], queue_dir=str(tmp_path))
+    assert after["status"] == status
     assert after["history"] == before["history"]
+    assert after["result"] == before["result"]
 
 
-def test_auto_close_does_not_fire_on_parked_parent(tmp_path):
-    """Parking is a deliberate pause; auto-closing it would defeat the status entirely."""
-    parent = _request_task(tmp_path)
-    park_task_handler(task_id=parent["task_id"], actor="ted", queue_dir=str(tmp_path))
-
-    child = _return_task(tmp_path, parent["task_id"])
-    assert "auto_closed_task_id" not in child
-    assert get_task_handler(parent["task_id"], queue_dir=str(tmp_path))["status"] == "parked"
-
-
-def test_auto_close_does_not_fire_on_unapproved_parent(tmp_path):
-    parent = _request_task(tmp_path, status="submitted")
-
-    child = _return_task(tmp_path, parent["task_id"])
-    assert "auto_closed_task_id" not in child
-    assert get_task_handler(parent["task_id"], queue_dir=str(tmp_path))["status"] == "submitted"
-
-
-def test_auto_close_does_not_fire_on_routing_failed_parent(tmp_path):
-    """The dispatcher is still retrying it — closing would end a task mid-retry."""
-    parent = _request_task(tmp_path, status="routing-failed")
-
-    child = _return_task(tmp_path, parent["task_id"])
-    assert "auto_closed_task_id" not in child
-    after = get_task_handler(parent["task_id"], queue_dir=str(tmp_path))
-    assert after["status"] == "routing-failed"
-
-
-def test_auto_close_from_statuses_is_a_literal_not_derived(tmp_path):
+def test_answering_agent_closes_its_own_task_with_its_own_note(tmp_path):
     """
-    Same lesson as VALID_TRANSITIONS: a set defined in terms of NON_TERMINAL_STATUSES would
-    silently admit any future status addition. This one is a literal, and must stay one.
+    #1756 (id 1839): the auto-close won the race, so the agent's note and output never
+    landed. With it gone, the explicit close is the one the record keeps.
     """
-    assert AUTO_CLOSE_FROM_STATUSES == {"approved", "in-progress"}
-    assert AUTO_CLOSE_FROM_STATUSES < NON_TERMINAL_STATUSES
-
-
-def test_auto_close_does_not_fire_on_archived_parent(tmp_path):
-    parent = _request_task(tmp_path)
-    archive = tmp_path / "archive"
-    archive.mkdir()
-    (tmp_path / parent["filename"]).rename(archive / parent["filename"])
-
+    parent = _request_task(tmp_path, status="in-progress")
     child = _return_task(tmp_path, parent["task_id"])
-    assert child["ok"] is True
-    assert "auto_closed_task_id" not in child
-    assert get_task_handler(parent["task_id"], queue_dir=str(tmp_path))["status"] == "approved"
+
+    res = update_task_handler(
+        task_id=parent["task_id"],
+        status="completed",
+        actor="security",
+        note=f"Audit filed: report.md. Return task {child['task_id']}.",
+        output="audit report filed",
+        queue_dir=str(tmp_path),
+    )
+    assert res["ok"] is True
+
+    closed = get_task_handler(parent["task_id"], queue_dir=str(tmp_path))
+    assert closed["history"][-1]["note"].startswith("Audit filed:")
+    assert closed["result"]["output"] == "audit report filed"
+    assert closed["result"]["completed_by"] == "security"
 
 
-def test_auto_close_skipped_when_parent_unresolvable(tmp_path):
-    child = _return_task(tmp_path, str(uuid.uuid4()))
-    assert child["ok"] is True
-    assert "auto_closed_task_id" not in child
+def test_forward_submit_back_to_the_requester_leaves_the_build_open(tmp_path):
+    """
+    #1013 (id 1096): a forward task addressed back to the build's requester (developer
+    hands a deploy back to research, citing research's build task) has the return shape,
+    and the auto-close closed the in-flight build. It is now just a link.
+    """
+    build = make_task(
+        tmp_path, source_agent="research", target_agent="developer", task_type="build"
+    )
+    set_task_status(tmp_path, build, "in-progress")
+
+    forward = make_task(
+        tmp_path,
+        source_agent="developer",
+        target_agent="research",
+        task_type="research",
+        originating_task_id=build["task_id"],
+    )
+
+    assert forward["ok"] is True
+    assert "auto_closed_task_id" not in forward
+    assert get_task_handler(build["task_id"], queue_dir=str(tmp_path))["status"] == "in-progress"
 
 
-def test_auto_close_absent_when_no_originating_task_id(tmp_path):
-    assert "auto_closed_task_id" not in make_task(tmp_path)
-
-
-def test_submit_succeeds_when_auto_close_raises(tmp_path, monkeypatch):
-    """The fail-safe must never fail the submit it is a side effect of."""
+def test_submit_never_calls_update_task(tmp_path, monkeypatch):
+    """No submit path writes another task's status, whatever originating_task_id names."""
     import src.tools.queue as q
 
     parent = _request_task(tmp_path)
-
-    def _boom(*args, **kwargs):
-        raise RuntimeError("disk on fire")
-
-    monkeypatch.setattr(q, "update_task_handler", _boom)
+    calls = []
+    # Recorded, not raised: the v0.6.0 auto-close swallowed any exception, so a raising
+    # stub would pass against the code this test exists to keep out.
+    monkeypatch.setattr(q, "update_task_handler", lambda *a, **kw: calls.append((a, kw)))
 
     child = _return_task(tmp_path, parent["task_id"])
     assert child["ok"] is True
-    assert "auto_closed_task_id" not in child
     assert (tmp_path / child["filename"]).exists()
-    assert get_task_handler(parent["task_id"], queue_dir=str(tmp_path))["status"] == "approved"
+    assert calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -2204,48 +2075,13 @@ def test_expired_terminal_tasks_are_still_filtered(tmp_path, status):
     assert list_tasks_handler(queue_dir=str(tmp_path)) == []
 
 
-def test_auto_close_note_carries_the_return_task_summary(tmp_path):
-    """
-    The auto-close always beats the answering agent's own explicit close, so its note is
-    what the history actually records. It should say what the reply was, not just that a
-    reply happened.
-    """
-    parent = submit_task_handler(
-        source_agent="developer",
-        target_agent="security",
-        task_type="audit",
-        summary="please audit",
-        description="d",
-        queue_dir=str(tmp_path),
-    )
-    path = tmp_path / parent["filename"]
-    data = yaml.safe_load(path.read_text())
-    data["status"] = "in-progress"
-    path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
-
-    submit_task_handler(
-        source_agent="security",
-        target_agent="developer",
-        task_type="audit",
-        summary="Audit complete: 0 critical, 1 medium",
-        description="d",
-        originating_task_id=parent["task_id"],
-        queue_dir=str(tmp_path),
-    )
-
-    closed = get_task_handler(task_id=parent["task_id"], queue_dir=str(tmp_path))
-    assert closed["status"] == "completed"
-    assert "Audit complete: 0 critical, 1 medium" in closed["history"][-1]["note"]
-
-
 # ---------------------------------------------------------------------------
 # Self-terminal `notify` tasks (vikunja#507)
 #
 # A notification is recorded and closed on delivery: no `submitted` row for the
 # dispatcher to launch, no `approved` row for an agent to claim, nothing for anyone
 # to close. Everything below is about that write being terminal AND still honest —
-# the auto-close it triggers, the approval it refuses, the transitions it must not
-# have widened.
+# the approval it refuses, the transitions it must not have widened.
 # ---------------------------------------------------------------------------
 
 
@@ -2323,26 +2159,18 @@ def test_non_notify_types_are_untouched(tmp_path):
         assert "self_terminal" not in result, task_type
 
 
-def test_notify_still_auto_closes_its_parent(tmp_path):
+def test_notify_closes_itself_and_leaves_its_parent_open(tmp_path):
     """
-    The terminal write must not short-circuit the auto-close.
-
-    This is the interaction the whole design depends on: the notification closes the
-    request it answers (mid-chain, already working) AND closes itself (new). If the
-    terminal write ever moved above `_auto_close_originating_task`, or replaced the
-    return path, the parent would be stranded exactly as before.
+    A notification is terminal on delivery, but it no longer closes the request it
+    answers (0.21.0): the agent that holds that request closes it.
     """
-    parent = _request_task(tmp_path, target="security", source="steward")
+    parent = _request_task(tmp_path, target="security", source="steward", status="in-progress")
 
     child = _notify(tmp_path, target_agent="steward", originating_task_id=parent["task_id"])
-    assert child["auto_closed_task_id"] == parent["task_id"]
     assert child["status"] == "completed"
+    assert "auto_closed_task_id" not in child
 
-    closed = get_task_handler(parent["task_id"], queue_dir=str(tmp_path))
-    assert closed["status"] == "completed"
-    assert child["task_id"] in closed["history"][-1]["note"]
-
-    # Both legs closed — nothing left open anywhere in the chain.
+    assert get_task_handler(parent["task_id"], queue_dir=str(tmp_path))["status"] == "in-progress"
     assert yaml.safe_load((tmp_path / child["filename"]).read_text())["status"] == "completed"
 
 

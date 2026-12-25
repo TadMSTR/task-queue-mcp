@@ -141,17 +141,15 @@ def test_cannot_amend_a_task_as_its_source_agent(server, as_attacker, monkeypatc
 
 
 # --------------------------------------------------------------------------- #
-# The auto-close path — reachable without ever calling update_task
+# A spoofed return — source_agent is bound even though submit no longer closes
 # --------------------------------------------------------------------------- #
 
 
-def test_cannot_trigger_the_auto_close_of_another_agents_task(server, monkeypatch, tmp_path):
+def test_cannot_submit_a_return_as_another_agent(server, monkeypatch, tmp_path):
     """
-    The submit-time auto-close terminally closes a task, and decides whether to fire from
-    source_agent/target_agent rather than from `actor`. Binding only the `actor` arguments
-    would have left this wide open: claim to be the agent the request was addressed to,
-    submit a return task, and the parent closes. Terminal statuses are immutable, so this
-    is not a recoverable mistake.
+    Until 0.21.0 a return-shaped submit closed its parent, so posing as the agent a request
+    was addressed to closed it terminally. That path is gone, but the return shape still
+    decides audit_round inheritance, so source_agent stays bound to the caller.
     """
     monkeypatch.setattr(auth_mod, "resolve_identity", lambda: VICTIM)
     parent = server.submit_task(
@@ -181,10 +179,10 @@ def test_cannot_trigger_the_auto_close_of_another_agents_task(server, monkeypatc
     assert server.get_task(parent["task_id"])["status"] == "in-progress"
 
 
-def test_the_honest_auto_close_still_works(server, monkeypatch, tmp_path):
+def test_the_honest_return_leaves_the_parent_for_its_owner(server, monkeypatch, tmp_path):
     """
-    The counterpart. Identity binding must not break the fail-safe it is protecting — this
-    is the exact developer→security→developer round trip the queue runs on.
+    The developer→security→developer round trip the queue runs on: the return is accepted,
+    and the audit task stays in-progress until security closes it with update_task.
     """
     monkeypatch.setattr(auth_mod, "resolve_identity", lambda: VICTIM)
     parent = server.submit_task(
@@ -208,7 +206,13 @@ def test_the_honest_auto_close_still_works(server, monkeypatch, tmp_path):
     )
 
     assert out["ok"] is True
-    assert out["auto_closed_task_id"] == parent["task_id"]
+    assert "auto_closed_task_id" not in out
+    assert server.get_task(parent["task_id"])["status"] == "in-progress"
+
+    closed = server.update_task(
+        task_id=parent["task_id"], status="completed", actor="security", note="Audit filed: x"
+    )
+    assert closed["ok"] is True
     assert server.get_task(parent["task_id"])["status"] == "completed"
 
 

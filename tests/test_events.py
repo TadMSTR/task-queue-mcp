@@ -254,7 +254,7 @@ def test_the_sweep_path_emits_failed_with_actor_and_on_behalf_of(tmp_path):
     )
 
 
-def test_auto_close_emits_started_then_completed_for_the_parent(tmp_path):
+def test_return_submit_emits_no_event_for_the_parent(tmp_path):
     parent = _submit(tmp_path, source_agent="developer", target_agent="security", task_type="audit")
     _set_status(tmp_path, parent["filename"], "approved")
     _clear(tmp_path)
@@ -265,9 +265,8 @@ def test_auto_close_emits_started_then_completed_for_the_parent(tmp_path):
         task_type="notify",
         originating_task_id=parent["task_id"],
     )
-    evs = [(e["event"], e["metadata"]["task_id"]) for e in _events(tmp_path)]
     pid = parent["task_id"]
-    assert ("task.started", pid) in evs and ("task.completed", pid) in evs
+    assert [e for e in _events(tmp_path) if e["metadata"]["task_id"] == pid] == []
 
 
 # ---------------------------------------------------------------------------

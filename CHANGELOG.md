@@ -4,6 +4,34 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-24
+
+### Changed
+
+- **Behaviour change for agents: `submit_task` no longer closes the task named in
+  `originating_task_id`** (vikunja#1797). From v0.6.0, a return-shaped submit (parent
+  `A → B`, new task `B → A`) closed an `approved` or `in-progress` parent as `completed`.
+  That code (`_auto_close_originating_task`, `AUTO_CLOSE_FROM_STATUSES`) and the
+  `auto_closed_task_id` response key are gone. The agent that holds a task closes it with
+  `update_task`, so its own note and `output` are what the record keeps.
+  `originating_task_id` still links the parent, the dispatcher still inherits its
+  `workflow_mode`, and an audit's return still inherits its `audit_round`. A session that
+  ends before closing its task now leaves it `in-progress`: the dispatcher's dead-run sweep
+  marks it `failed` when the dispatcher launched that session, and otherwise it stays open.
+  `failed` is terminal, the operator's transitions included, so anything that requires the
+  task to end `completed` (a merge gate reading a build's audit task) refuses until it
+  accepts the swept state (vikunja#1824).
+  Deploy the skills that close their own tasks before this image.
+
+### Fixed
+
+- **A forward hand-off back to the build's requester no longer closes the build**
+  (vikunja#1013). It had the return shape, so the auto-close closed the in-flight
+  build task.
+- **The answering agent's close note and `output` land on the record** (vikunja#1756).
+  The auto-close always ran first, so the explicit close found the task already terminal
+  and `result.output` stayed empty.
+
 ## [0.20.0] - 2026-12-24
 
 ### Fixed
