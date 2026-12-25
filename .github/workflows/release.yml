@@ -33,7 +33,7 @@ jobs:
       CONTAINER: tq-publish
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The tag must name the version the package declares. A mismatch would publish an
       # image whose label, tag and pyproject disagree about what it is.
@@ -259,7 +259,7 @@ jobs:
       contents: write # gh release create / edit
 
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
