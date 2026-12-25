@@ -16,8 +16,9 @@ All notable changes to this project will be documented in this file.
   `update_task`, so its own note and `output` are what the record keeps.
   `originating_task_id` still links the parent, the dispatcher still inherits its
   `workflow_mode`, and an audit's return still inherits its `audit_round`. A session that
-  ends before closing its task now leaves it `in-progress` until the dispatcher's dead-run
-  sweep marks it `failed`. Deploy the skills that close their own tasks before this image.
+  ends before closing its task now leaves it `in-progress`: the dispatcher's dead-run sweep
+  marks it `failed` when the dispatcher launched that session, and otherwise it stays open.
+  Deploy the skills that close their own tasks before this image.
 
 ### Fixed
 
