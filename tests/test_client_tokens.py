@@ -459,6 +459,8 @@ def test_list_accepts_the_page_ceiling(tmp_path, http):
         "limit=1_0",
         "limit=%205",
         "offset=1234567890",
+        "offset=5%0A",  # a trailing newline: fullmatch, not match with ^...$
+        "limit=5%0A",
         "include_archived=maybe",
         "include_dead_letters=2",
         "stauts=approved",  # a misspelt filter must not return the unfiltered queue
