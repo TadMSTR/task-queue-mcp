@@ -2,6 +2,7 @@ import functools
 import json
 import logging
 import os
+import re
 import sys
 from contextlib import asynccontextmanager
 from datetime import date, datetime
@@ -771,14 +772,25 @@ def _query_bool(params, name: str) -> bool:
     raise ValueError(f"{name} must be true or false, got {raw!r}")
 
 
-def _query_limit(params) -> int:
-    raw = params.get("limit")
+# Plain ASCII digits only, matched whole. int() alone also takes " 5", "1_0" and non-ASCII
+# digits such as "٣", so a value the caller didn't mean could pass as one it did.
+_QUERY_INT_RE = re.compile(r"[0-9]{1,9}")
+
+
+def _query_int(params, name: str) -> int | None:
+    """A non-negative integer query parameter, or None when absent. Raises ValueError."""
+    raw = params.get(name)
     if raw is None:
+        return None
+    if not _QUERY_INT_RE.fullmatch(raw):
+        raise ValueError(f"{name} must be a non-negative integer, got {raw[:32]!r}")
+    return int(raw)
+
+
+def _query_limit(params) -> int:
+    limit = _query_int(params, "limit")
+    if limit is None:
         return LIST_DEFAULT_LIMIT
-    try:
-        limit = int(raw)
-    except ValueError:
-        raise ValueError(f"limit must be an integer, got {raw!r}") from None
     # Out of range is refused, not clamped. A client asking for 5000 and silently getting
     # 1000 would still be told by `truncated`, but it would never learn the cap exists.
     if not 1 <= limit <= LIST_PAGE_MAX:
@@ -787,17 +799,9 @@ def _query_limit(params) -> int:
 
 
 def _query_offset(params) -> int:
-    raw = params.get("offset")
-    if raw is None:
-        return 0
-    try:
-        offset = int(raw)
-    except ValueError:
-        raise ValueError(f"offset must be an integer, got {raw!r}") from None
-    # Refused, not clamped, like limit: a negative offset is the caller's bug.
-    if offset < 0:
-        raise ValueError(f"offset must be 0 or more, got {offset}")
-    return offset
+    # Refused, not clamped, like limit: a negative or malformed offset is the caller's bug.
+    offset = _query_int(params, "offset")
+    return 0 if offset is None else offset
 
 
 @_control_route("/tasks", "GET", SCOPE_READ)

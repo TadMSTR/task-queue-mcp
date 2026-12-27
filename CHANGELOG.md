@@ -16,6 +16,12 @@ All notable changes to this project will be documented in this file.
   CloudCLI Task Queue plugin's paged list (task-queue-plugin-qol-2026-12); before this, it
   read up to 1,000 records on every refresh and the rest of the queue was out of reach.
 
+### Changed
+
+- **`limit` and `offset` take plain ASCII digits only** (at most 9). Python's `int()` also
+  accepted `" 5"`, `"1_0"` and non-ASCII digits such as `"٣"`, so `limit` did too; those are
+  now a 400 like any other malformed value. The error quotes at most 32 characters of it.
+
 ### Added (CI and repository)
 
 - **Repository security controls.** CI and repository metadata only; nothing in the

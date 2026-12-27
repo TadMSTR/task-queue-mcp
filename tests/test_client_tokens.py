@@ -452,6 +452,13 @@ def test_list_accepts_the_page_ceiling(tmp_path, http):
         "offset=abc",
         "offset=1.5",
         "offset=",
+        # int() accepts all of these; the API must not (KB IV-70)
+        "offset=%205",
+        "offset=1_0",
+        "offset=%D9%A3",  # ARABIC-INDIC DIGIT THREE
+        "limit=1_0",
+        "limit=%205",
+        "offset=1234567890",
         "include_archived=maybe",
         "include_dead_letters=2",
         "stauts=approved",  # a misspelt filter must not return the unfiltered queue
