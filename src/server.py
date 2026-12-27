@@ -751,6 +751,7 @@ LIST_QUERY_PARAMS = frozenset(
         "include_archived",
         "include_dead_letters",
         "limit",
+        "offset",
     }
 )
 LIST_DEFAULT_LIMIT = 200
@@ -785,14 +786,29 @@ def _query_limit(params) -> int:
     return limit
 
 
+def _query_offset(params) -> int:
+    raw = params.get("offset")
+    if raw is None:
+        return 0
+    try:
+        offset = int(raw)
+    except ValueError:
+        raise ValueError(f"offset must be an integer, got {raw!r}") from None
+    # Refused, not clamped, like limit: a negative offset is the caller's bug.
+    if offset < 0:
+        raise ValueError(f"offset must be 0 or more, got {offset}")
+    return offset
+
+
 @_control_route("/tasks", "GET", SCOPE_READ)
 async def http_list_tasks(request: Request, client: Client) -> Response:
     """
     list_tasks over HTTP. Returns {ok, tasks, count, truncated}.
 
-    `count` is how many records matched, and `truncated` is true when that is more than
-    were returned. Filters, TTL exemptions, dead-letter handling and ordering are
-    list_tasks_handler's, unchanged; only the ceiling differs (LIST_PAGE_MAX, not 200).
+    `count` is how many records matched, and `truncated` is true when more remain after
+    this page. Filters, TTL exemptions, dead-letter handling and ordering are
+    list_tasks_handler's, unchanged; the ceiling differs (LIST_PAGE_MAX, not 200), and
+    `offset` (HTTP only) skips that many matches so a client can page.
     """
     params = request.query_params
     unknown = sorted(set(params.keys()) - LIST_QUERY_PARAMS)
@@ -815,6 +831,7 @@ async def http_list_tasks(request: Request, client: Client) -> Response:
             include_archived=_query_bool(params, "include_archived"),
             include_dead_letters=_query_bool(params, "include_dead_letters"),
             limit=_query_limit(params),
+            offset=_query_offset(params),
             queue_dir=QUEUE_DIR,
         )
     except ValueError as exc:

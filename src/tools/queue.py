@@ -1704,21 +1704,29 @@ def list_tasks_page_handler(
     include_dead_letters: bool = False,
     limit: int = 200,
     queue_dir: str | None = None,
+    offset: int = 0,
 ) -> dict:
     """
     list_tasks for the HTTP read API: the same records, plus what the limit cut off.
 
     Returns {tasks, count, truncated}. `count` is the number of records that MATCHED, not
-    the number returned, and `truncated` is true whenever it exceeds `len(tasks)`. The MCP
-    tool returns a bare list and cannot say it truncated; that silence is how a
-    dead-letter listing once returned 200 rows and none of the records it was asked for
-    (see _matching_tasks's sort). A client reading over HTTP gets told.
+    the number returned, and `truncated` is true whenever records remain after this page
+    (`offset + len(tasks) < count`). The MCP tool returns a bare list and cannot say it
+    truncated; that silence is how a dead-letter listing once returned 200 rows and none
+    of the records it was asked for (see _matching_tasks's sort). A client reading over
+    HTTP gets told.
 
-    Raises ValueError on an unrecognised status, like list_tasks_handler.
+    `offset` skips that many matches, after the sort, so a client can page through the
+    rest. An offset past the end is an empty page with the full `count`, not an error.
+
+    Raises ValueError on an unrecognised status, like list_tasks_handler, and on a
+    negative offset.
     """
     if queue_dir is None:
         queue_dir = os.environ.get("TASK_QUEUE_DIR", "/task-queue")
 
+    if offset < 0:
+        raise ValueError(f"offset must be 0 or more, got {offset}")
     limit = max(1, min(limit, LIST_PAGE_MAX))
     matched = _matching_tasks(
         target_agent,
@@ -1729,13 +1737,13 @@ def list_tasks_page_handler(
         include_dead_letters,
         queue_dir,
     )
-    page = matched[:limit]
+    page = matched[offset : offset + limit]
     tasks = _public_tasks(page)
     return {
         "tasks": tasks,
         # A row _public_tasks dropped is not counted as matched either.
         "count": len(matched) - (len(page) - len(tasks)),
-        "truncated": len(matched) > len(page),
+        "truncated": offset + len(page) < len(matched),
     }
 
 
