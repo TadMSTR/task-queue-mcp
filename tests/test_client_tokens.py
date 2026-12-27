@@ -44,6 +44,7 @@ from src.tools.queue import (
     LIST_TASKS_MAX,
     get_task_handler,
     list_tasks_handler,
+    list_tasks_page_handler,
     submit_task_handler,
 )
 
@@ -447,6 +448,19 @@ def test_list_accepts_the_page_ceiling(tmp_path, http):
         "limit=0",
         f"limit={LIST_PAGE_MAX + 1}",
         "limit=abc",
+        "offset=-1",  # refused, not clamped to 0
+        "offset=abc",
+        "offset=1.5",
+        "offset=",
+        # int() accepts all of these; the API must not (KB IV-70)
+        "offset=%205",
+        "offset=1_0",
+        "offset=%D9%A3",  # ARABIC-INDIC DIGIT THREE
+        "limit=1_0",
+        "limit=%205",
+        "offset=1234567890",
+        "offset=5%0A",  # a trailing newline: fullmatch, not match with ^...$
+        "limit=5%0A",
         "include_archived=maybe",
         "include_dead_letters=2",
         "stauts=approved",  # a misspelt filter must not return the unfiltered queue
@@ -456,6 +470,60 @@ def test_list_refuses_bad_queries_with_400(http, query):
     resp = http.get(f"/tasks?{query}", headers=_auth(READ_TOKEN))
     assert resp.status_code == 400
     assert resp.json()["ok"] is False
+
+
+def _ids(body):
+    return [t["id"] for t in body["tasks"]]
+
+
+def test_list_offset_returns_the_next_page_of_the_same_order(tmp_path, http):
+    _seed(tmp_path, 5)
+    full = http.get("/tasks", headers=_auth(READ_TOKEN)).json()
+    body = http.get("/tasks?limit=2&offset=2", headers=_auth(READ_TOKEN)).json()
+    assert _ids(body) == _ids(full)[2:4]
+    assert (body["count"], body["truncated"]) == (5, True)
+
+
+def test_list_last_page_is_not_truncated(tmp_path, http):
+    _seed(tmp_path, 5)
+    full = http.get("/tasks", headers=_auth(READ_TOKEN)).json()
+    body = http.get("/tasks?limit=2&offset=4", headers=_auth(READ_TOKEN)).json()
+    assert _ids(body) == _ids(full)[4:]
+    assert (body["count"], body["truncated"]) == (5, False)
+
+
+def test_list_offset_past_the_end_is_an_empty_page_with_the_full_count(tmp_path, http):
+    _seed(tmp_path, 3)
+    resp = http.get("/tasks?offset=10", headers=_auth(READ_TOKEN))
+    assert resp.status_code == 200
+    body = resp.json()
+    assert (body["tasks"], body["count"], body["truncated"]) == ([], 3, False)
+
+
+def test_list_offset_applies_after_the_filters(tmp_path, http):
+    _seed(tmp_path, 3, target="developer")
+    _seed(tmp_path, 3, target="writer")
+    status = http.get("/tasks", headers=_auth(READ_TOKEN)).json()["tasks"][0]["status"]
+    query = f"target_agent=writer&status={status}"
+    full = http.get(f"/tasks?{query}", headers=_auth(READ_TOKEN)).json()
+    body = http.get(f"/tasks?{query}&limit=1&offset=1", headers=_auth(READ_TOKEN)).json()
+    assert full["count"] == 3
+    assert _ids(body) == _ids(full)[1:2]
+    assert (body["count"], body["truncated"]) == (3, True)
+    assert body["tasks"][0]["target_agent"] == "writer"
+
+
+def test_list_offset_zero_is_the_old_call_shape(tmp_path, http):
+    _seed(tmp_path, 4)
+    old = http.get("/tasks?limit=3", headers=_auth(READ_TOKEN)).json()
+    new = http.get("/tasks?limit=3&offset=0", headers=_auth(READ_TOKEN)).json()
+    assert old == new
+    assert (len(old["tasks"]), old["count"], old["truncated"]) == (3, 4, True)
+
+
+def test_the_page_handler_refuses_a_negative_offset(tmp_path):
+    with pytest.raises(ValueError, match="offset"):
+        list_tasks_page_handler(offset=-1, queue_dir=str(tmp_path))
 
 
 def test_list_includes_dead_letters_only_when_asked(tmp_path, http):

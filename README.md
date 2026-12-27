@@ -423,13 +423,15 @@ MCP tool calls write no `channel`, and records written before v0.11.0 are not re
 
 ### Reading the queue — `GET /tasks`, `GET /tasks/{id}`
 
-`GET /tasks` takes `target_agent`, `source_agent`, `status` (single or comma-separated), `task_type`, `include_archived`, `include_dead_letters` (`true`/`false`) and `limit` (default 200, max 1000). It returns:
+`GET /tasks` takes `target_agent`, `source_agent`, `status` (single or comma-separated), `task_type`, `include_archived`, `include_dead_letters` (`true`/`false`) `limit` (default 200, max 1000) and `offset` (default 0, since v0.22.0). It returns:
 
 ```json
 {"ok": true, "tasks": [...], "count": 612, "truncated": true}
 ```
 
-`count` is how many records **matched**, not how many came back, and `truncated` is true whenever that is more than `len(tasks)`. The MCP tool returns a bare list and cannot say it cut anything off. That silence is how one dead-letter listing returned 200 rows and none of the records it was asked for. A client rendering this list should show `truncated`, not hide it.
+`count` is how many records **matched**, not how many came back, and `truncated` is true whenever more matches remain after this page: `offset + len(tasks) < count` (with no `offset`, that is `count > len(tasks)`). The MCP tool returns a bare list and cannot say it cut anything off. That silence is how one dead-letter listing returned 200 rows and none of the records it was asked for. A client rendering this list should show `truncated`, not hide it.
+
+**Paging (since v0.22.0).** `offset` skips that many matches after the sort, so `offset=50&limit=50` is the second page of 50. `count` stays the total, and `truncated` means more remain after this page (`offset + len(tasks) < count`). An offset past the end returns no tasks, the full `count` and `truncated: false`. A negative or non-integer `offset` is a 400; both `limit` and `offset` take plain ASCII digits only. Pages are cut from a fresh listing on each call, so a task submitted or archived between two calls can shift a row across the page boundary; a client that needs a stable snapshot reads one page with `limit=1000`. A server before v0.22.0 answers `offset` with a 400 naming it as an unknown parameter, which a client can use to fall back to page 1.
 
 An unknown status, an unknown query parameter (a misspelt filter would otherwise return the unfiltered queue), a non-boolean flag, or a `limit` outside 1–1000 is a `400`. A limit above the ceiling is refused rather than clamped, so a client learns the cap exists.
 

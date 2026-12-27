@@ -2,6 +2,7 @@ import functools
 import json
 import logging
 import os
+import re
 import sys
 from contextlib import asynccontextmanager
 from datetime import date, datetime
@@ -751,6 +752,7 @@ LIST_QUERY_PARAMS = frozenset(
         "include_archived",
         "include_dead_letters",
         "limit",
+        "offset",
     }
 )
 LIST_DEFAULT_LIMIT = 200
@@ -770,14 +772,25 @@ def _query_bool(params, name: str) -> bool:
     raise ValueError(f"{name} must be true or false, got {raw!r}")
 
 
-def _query_limit(params) -> int:
-    raw = params.get("limit")
+# Plain ASCII digits only, matched whole. int() alone also takes " 5", "1_0" and non-ASCII
+# digits such as "٣", so a value the caller didn't mean could pass as one it did.
+_QUERY_INT_RE = re.compile(r"[0-9]{1,9}")
+
+
+def _query_int(params, name: str) -> int | None:
+    """A non-negative integer query parameter, or None when absent. Raises ValueError."""
+    raw = params.get(name)
     if raw is None:
+        return None
+    if not _QUERY_INT_RE.fullmatch(raw):
+        raise ValueError(f"{name} must be a non-negative integer, got {raw[:32]!r}")
+    return int(raw)
+
+
+def _query_limit(params) -> int:
+    limit = _query_int(params, "limit")
+    if limit is None:
         return LIST_DEFAULT_LIMIT
-    try:
-        limit = int(raw)
-    except ValueError:
-        raise ValueError(f"limit must be an integer, got {raw!r}") from None
     # Out of range is refused, not clamped. A client asking for 5000 and silently getting
     # 1000 would still be told by `truncated`, but it would never learn the cap exists.
     if not 1 <= limit <= LIST_PAGE_MAX:
@@ -785,14 +798,21 @@ def _query_limit(params) -> int:
     return limit
 
 
+def _query_offset(params) -> int:
+    # Refused, not clamped, like limit: a negative or malformed offset is the caller's bug.
+    offset = _query_int(params, "offset")
+    return 0 if offset is None else offset
+
+
 @_control_route("/tasks", "GET", SCOPE_READ)
 async def http_list_tasks(request: Request, client: Client) -> Response:
     """
     list_tasks over HTTP. Returns {ok, tasks, count, truncated}.
 
-    `count` is how many records matched, and `truncated` is true when that is more than
-    were returned. Filters, TTL exemptions, dead-letter handling and ordering are
-    list_tasks_handler's, unchanged; only the ceiling differs (LIST_PAGE_MAX, not 200).
+    `count` is how many records matched, and `truncated` is true when more remain after
+    this page. Filters, TTL exemptions, dead-letter handling and ordering are
+    list_tasks_handler's, unchanged; the ceiling differs (LIST_PAGE_MAX, not 200), and
+    `offset` (HTTP only) skips that many matches so a client can page.
     """
     params = request.query_params
     unknown = sorted(set(params.keys()) - LIST_QUERY_PARAMS)
@@ -815,6 +835,7 @@ async def http_list_tasks(request: Request, client: Client) -> Response:
             include_archived=_query_bool(params, "include_archived"),
             include_dead_letters=_query_bool(params, "include_dead_letters"),
             limit=_query_limit(params),
+            offset=_query_offset(params),
             queue_dir=QUEUE_DIR,
         )
     except ValueError as exc:

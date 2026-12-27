@@ -2,9 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.22.0] - 2026-12-27
 
 ### Added
+
+- **`offset` on `GET /tasks`.** The HTTP read API can page: `offset` skips that many
+  matches after the usual sort (dead letters first when asked for, then newest first).
+  It must be an integer, 0 or more; anything else is a 400, never clamped, and absent
+  means 0. `count` is still the total number of matches, and `truncated` now means "more
+  remain after this page" (`offset + len(tasks) < count`). An offset past the end is an
+  empty page with the full `count` and `truncated: false`. The old call shape (no
+  `offset`) returns exactly what it did. The MCP tool `list_tasks` is unchanged. For the
+  CloudCLI Task Queue plugin's paged list (task-queue-plugin-qol-2026-12); before this, it
+  read up to 1,000 records on every refresh and the rest of the queue was out of reach.
+
+### Changed
+
+- **`limit` and `offset` take plain ASCII digits only** (at most 9). Python's `int()` also
+  accepted `" 5"`, `"1_0"` and non-ASCII digits such as `"٣"`, so `limit` did too; those are
+  now a 400 like any other malformed value. The error quotes at most 32 characters of it.
+
+### Added (CI and repository)
 
 - **Repository security controls.** CI and repository metadata only; nothing in the
   image or the server changes.
