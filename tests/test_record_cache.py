@@ -43,13 +43,13 @@ def aged(monkeypatch):
 def parses(monkeypatch):
     """A list that collects the path of every file the loader parses."""
     seen: list[str] = []
-    real = q._load_task_file
+    real = q._parse_task_file
 
     def counting(path):
         seen.append(path)
         return real(path)
 
-    monkeypatch.setattr(q, "_load_task_file", counting)
+    monkeypatch.setattr(q, "_parse_task_file", counting)
     return seen
 
 
@@ -456,3 +456,202 @@ def test_get_and_update_read_disk_even_when_the_listing_is_stale(tmp_path, monke
         on_disk = yaml.safe_load(f)
     assert on_disk["summary"] == "new!"
     assert on_disk["status"] == "in-progress"
+
+
+# ---------------------------------------------------------------------------
+# 9. Failures that say nothing about the file (audit task-queue-mcp-listing-cache-2026-12)
+# ---------------------------------------------------------------------------
+
+
+def _fail_open_once(monkeypatch, target: str, exc: BaseException) -> list[str]:
+    """queue.py's open() raises `exc` the first time `target` is opened, then works."""
+    failed: list[str] = []
+
+    def flaky_open(path, *a, **kw):
+        if path == target and not failed:
+            failed.append(path)
+            raise exc
+        return open(path, *a, **kw)
+
+    monkeypatch.setattr(q, "open", flaky_open, raising=False)
+    return failed
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [OSError(24, "Too many open files"), OSError(5, "Input/output error"), MemoryError()],
+    ids=["EMFILE", "EIO", "MemoryError"],
+)
+def test_transient_read_failure_hides_the_record_for_one_listing_only(
+    tmp_path, aged, monkeypatch, caplog, exc
+):
+    # F-01: a failed read was cached as "unparseable" under an unchanged identity, so the
+    # record stayed out of every later listing until its file changed.
+    keep = _record()
+    _write(tmp_path, keep)
+    flaky = _record(status="approved")
+    path = _write(tmp_path, flaky)
+    failed = _fail_open_once(monkeypatch, path, exc)
+
+    with caplog.at_level(logging.WARNING, logger="src.tools.record_cache"):
+        assert set(_statuses(tmp_path)) == {keep["id"]}
+    assert failed == [path]
+    assert set(_statuses(tmp_path)) == {keep["id"], flaky["id"]}
+    assert _queue_summary(str(tmp_path))["counts"] == {"approved": 1, "completed": 1}
+    assert any("read failed" in r.getMessage() for r in caplog.records)
+
+
+def test_transient_failure_of_a_cached_record_is_not_cached_either(tmp_path, monkeypatch):
+    # The record was cached, then its file changed (so it is re-read) and that read failed:
+    # the old entry must not survive, and the failure must not replace it.
+    clock = [time.time_ns() + AHEAD_NS]
+    monkeypatch.setattr(rc, "_clock_ns", lambda: clock[0])
+    record = _record(summary="old!")
+    path = _write(tmp_path, record)
+    assert _summaries(tmp_path) == {record["id"]: "old!"}
+
+    _replace_atomic(path, _text({**record, "summary": "new!"}))
+    clock[0] = time.time_ns() + AHEAD_NS
+    _fail_open_once(monkeypatch, path, OSError(24, "Too many open files"))
+    assert _summaries(tmp_path) == {}
+    assert _summaries(tmp_path) == {record["id"]: "new!"}
+
+
+def test_a_yaml_error_is_still_cached(tmp_path, aged, parses):
+    # The other half of F-01's fix: a deterministic parse failure keeps its negative entry.
+    bad = os.path.join(str(tmp_path), "20261228-120000-badbadba.yml")
+    with open(bad, "w") as f:
+        f.write("id: [unclosed\n")
+    assert _statuses(tmp_path) == {}
+    parses.clear()
+    assert _statuses(tmp_path) == {}
+    assert parses == []
+
+
+def test_load_task_file_still_returns_none_on_a_read_failure(tmp_path, monkeypatch):
+    # get_task and the mutation paths keep their contract: None, never a raise.
+    path = _write(tmp_path, _record())
+    _fail_open_once(monkeypatch, path, OSError(5, "Input/output error"))
+    assert q._load_task_file(path) is None
+    assert q._load_task_file(path)["id"]
+
+
+def test_stat_failure_other_than_gone_is_logged(tmp_path, aged, monkeypatch, caplog):
+    # F-02: every OSError from stat used to skip the record silently.
+    keep = _record()
+    _write(tmp_path, keep)
+    broken = _write(tmp_path, _record())
+    real_stat = rc._stat
+
+    def stat(p):
+        if p == broken:
+            raise OSError(5, "Input/output error")
+        return real_stat(p)
+
+    monkeypatch.setattr(rc, "_stat", stat)
+    with caplog.at_level(logging.WARNING, logger="src.tools.record_cache"):
+        assert set(_statuses(tmp_path)) == {keep["id"]}
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("stat failed" in m and os.path.basename(broken) in m for m in msgs), msgs
+
+
+def test_file_gone_between_scandir_and_stat_stays_silent(tmp_path, aged, monkeypatch, caplog):
+    keep = _record()
+    _write(tmp_path, keep)
+    vanished = _write(tmp_path, _record())
+    real_stat = rc._stat
+
+    def stat(p):
+        if p == vanished:
+            os.remove(p)
+            raise FileNotFoundError(p)
+        return real_stat(p)
+
+    monkeypatch.setattr(rc, "_stat", stat)
+    with caplog.at_level(logging.WARNING, logger="src.tools.record_cache"):
+        assert set(_statuses(tmp_path)) == {keep["id"]}
+    assert caplog.records == []
+
+
+def test_dangling_symlink_is_logged(tmp_path, aged, caplog):
+    keep = _record()
+    _write(tmp_path, keep)
+    os.symlink(tmp_path / "nowhere", tmp_path / "20261228-120000-dangling.yml")
+    with caplog.at_level(logging.WARNING, logger="src.tools.record_cache"):
+        assert set(_statuses(tmp_path)) == {keep["id"]}
+    assert any("stat failed" in r.getMessage() for r in caplog.records)
+
+
+def test_a_name_in_a_warning_cannot_forge_a_log_line(tmp_path, aged, caplog):
+    keep = _record()
+    _write(tmp_path, keep)
+    os.symlink(tmp_path / "nowhere", tmp_path / ("x\nFORGED " + "y" * 200 + ".yml"))
+    with caplog.at_level(logging.WARNING, logger="src.tools.record_cache"):
+        assert set(_statuses(tmp_path)) == {keep["id"]}
+    (msg,) = [r.getMessage() for r in caplog.records]
+    assert "\n" not in msg
+    assert "y" * 121 not in msg
+
+
+def test_fifo_named_yml_is_skipped_without_blocking(tmp_path, aged, caplog):
+    # F-03: open() on a FIFO blocks until a writer appears, holding the listing's worker
+    # thread forever. Run the listing on a daemon thread so the pre-fix code fails, not hangs.
+    keep = _record()
+    _write(tmp_path, keep)
+    os.mkfifo(tmp_path / "20261228-120000-fifofifo.yml")
+    result: list = []
+
+    def listing():
+        result.append(set(_statuses(tmp_path)))
+
+    with caplog.at_level(logging.WARNING, logger="src.tools.record_cache"):
+        t = threading.Thread(target=listing, daemon=True)
+        t.start()
+        t.join(5)
+    assert not t.is_alive(), "listing blocked on a FIFO"
+    assert result == [{keep["id"]}]
+    assert any("not a regular file" in r.getMessage() for r in caplog.records)
+
+
+def test_archive_is_read_but_never_kept(tmp_path, aged, parses):
+    # F-04: one include_archived listing used to keep every archived record in memory for
+    # the life of the process.
+    active = _record()
+    _write(tmp_path, active)
+    archived = _record()
+    _write(tmp_path / "archive", archived)
+    _write(tmp_path / "dead-letters", _record(status="failed"))
+
+    rows = list_tasks_handler(queue_dir=str(tmp_path), include_archived=True)
+    assert {t["id"] for t in rows} == {active["id"], archived["id"]}
+    keys = {loc for _d, loc in q._RECORD_CACHE._dirs if _d.startswith(str(tmp_path))}
+    assert keys == {"queue"}
+
+    parses.clear()
+    list_tasks_handler(queue_dir=str(tmp_path), include_archived=True)
+    assert [os.path.basename(os.path.dirname(p)) for p in parses] == ["archive"]
+
+    _queue_summary(str(tmp_path))
+    keys = {loc for _d, loc in q._RECORD_CACHE._dirs if _d.startswith(str(tmp_path))}
+    assert keys == {"queue", "dead-letters"}
+
+
+def test_unlistable_directory_is_logged_and_lists_nothing(tmp_path, aged, caplog):
+    # F-02's scandir half: a missing archive/ is normal and silent; anything else is logged.
+    _write(tmp_path, _record())
+    (tmp_path / "dead-letters").write_text("not a directory")
+    with caplog.at_level(logging.WARNING, logger="src.tools.record_cache"):
+        assert _queue_summary(str(tmp_path))["dead_letters"] == 0
+        list_tasks_handler(queue_dir=str(tmp_path), include_archived=True)
+    msgs = [r.getMessage() for r in caplog.records]
+    assert msgs == [msgs[0]] and "cannot list dead-letters directory" in msgs[0], msgs
+
+
+def test_a_non_mapping_document_is_skipped_and_cached(tmp_path, aged, parses):
+    path = os.path.join(str(tmp_path), "20261228-120000-listlist.yml")
+    with open(path, "w") as f:
+        f.write("- just\n- a list\n")
+    assert _statuses(tmp_path) == {}
+    parses.clear()
+    assert _statuses(tmp_path) == {}
+    assert parses == []

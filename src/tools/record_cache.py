@@ -30,10 +30,17 @@ The file is stat'ed BEFORE it is read. If it changes between the two, the entry 
 content under the older identity, and the next listing's stat no longer matches, so it is
 parsed again: the order can cost a parse, never serve a stale record. The reverse order
 could cache old content under the new identity, which is the one thing this must not do.
+
+Only a deterministic result is cached: a record, or a file whose content is not a task (the
+loader returns None). A read that failed (the loader raises OSError or MemoryError: EMFILE,
+EIO, ENOMEM) says nothing about the file, so it is not stored and the next listing reads the
+file again. Caching it would hide the record from every listing until the file changed
+(audit F-01 of task-queue-mcp-listing-cache-2026-12).
 """
 
 import logging
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable
@@ -52,6 +59,14 @@ _stat = os.stat
 # logged once per identity rather than on every listing.
 _UNPARSEABLE = object()
 
+# Longest file name a warning quotes. Names come from the directory, so any writer chooses them.
+_NAME_LOG_MAX = 120
+
+
+def _name_for_log(name: str) -> str:
+    """repr() so a control character in a name can't forge a log line; cut to a fixed length."""
+    return repr(name[:_NAME_LOG_MAX])
+
 
 def _identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
@@ -60,6 +75,7 @@ def _identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
 class RecordCache:
     """
     {(directory, location): {name: (identity, record | _UNPARSEABLE)}}, behind one lock.
+    A directory loaded with keep=False has no entry.
 
     The lock guards the dict only. Parsing runs outside it, and each listing builds that
     directory's new map and swaps it in at the end, last writer wins. Two concurrent
@@ -85,12 +101,19 @@ class RecordCache:
         directory: str,
         location: str,
         loader: Callable[[str], dict | None],
+        keep: bool = True,
     ) -> list[dict]:
         """
         Every *.yml record in `directory`, in scandir order, tagged with _path and _location.
 
         Answers what queue._load_dir would: the same files (glob's `*.yml`, so no dot-names
-        and no `.tmp`), the same order, the same skipped unparseable files.
+        and no `.tmp`), the same order, the same skipped unparseable files. Two differences,
+        both skips: a name that is not a regular file (a FIFO would block open() forever,
+        audit F-03), and a file whose stat or read failed, each with a warning.
+
+        `loader` returns the record, or None for content that is not a task, and raises
+        OSError or MemoryError when the read itself failed. With keep=False the directory is
+        read the same way and nothing is stored for it.
         """
         key = (directory, location)
         start_ns = _clock_ns()
@@ -101,8 +124,13 @@ class RecordCache:
         try:
             with os.scandir(directory) as it:
                 names = [e.name for e in it if e.name.endswith(".yml") and e.name[0] != "."]
-        except OSError:
-            # glob answers [] for a missing or unreadable directory; so does this.
+        except OSError as e:
+            # glob answers [] for a missing or unreadable directory; so does this. Only a
+            # missing one is normal (archive/ and dead-letters/ are created on first use).
+            if not isinstance(e, FileNotFoundError):
+                logger.warning(
+                    "record cache: cannot list %s directory: %s", location, e.strerror or e
+                )
             with self._lock:
                 self._dirs.pop(key, None)
             return []
@@ -114,8 +142,23 @@ class RecordCache:
             path = os.path.join(directory, name)
             try:
                 st = _stat(path)
-            except OSError:
-                # Gone between scandir and stat: the archive move racing this listing.
+            except OSError as e:
+                # Gone between scandir and stat is the archive move racing this listing, and
+                # stays silent. Anything else (EIO, ELOOP, a dangling symlink) is logged.
+                if not isinstance(e, FileNotFoundError) or os.path.lexists(path):
+                    logger.warning(
+                        "Skipping task file %s in %s: stat failed: %s",
+                        _name_for_log(name),
+                        location,
+                        e.strerror or e,
+                    )
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                logger.warning(
+                    "Skipping task file %s in %s: not a regular file",
+                    _name_for_log(name),
+                    location,
+                )
                 continue
             ident = _identity(st)
             is_racy = max(st.st_mtime_ns, st.st_ctime_ns) >= racy_after
@@ -125,7 +168,17 @@ class RecordCache:
                 value = cached[1]
             else:
                 parsed += 1
-                record = loader(path)
+                try:
+                    record = loader(path)
+                except (OSError, MemoryError) as e:
+                    # Not cached: the next listing reads the file again.
+                    logger.warning(
+                        "Skipping task file %s in %s for this listing: read failed: %s",
+                        _name_for_log(name),
+                        location,
+                        getattr(e, "strerror", None) or e,
+                    )
+                    continue
                 if record is None:
                     value = _UNPARSEABLE
                 else:
@@ -134,13 +187,16 @@ class RecordCache:
                     value = record
             if is_racy:
                 racy += 1
-            else:
+            elif keep:
                 new[name] = (ident, value)
             if value is not _UNPARSEABLE:
                 records.append(value)
 
         with self._lock:
-            self._dirs[key] = new
+            if keep:
+                self._dirs[key] = new
+            else:
+                self._dirs.pop(key, None)
         evicted = sum(1 for name in old if name not in new)
         logger.debug(
             "record cache %s/%s: hits=%d parsed=%d racy=%d evicted=%d",

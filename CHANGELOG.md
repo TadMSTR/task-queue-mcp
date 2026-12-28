@@ -33,6 +33,14 @@ All notable changes to this project will be documented in this file.
   than on every listing. Rows a listing returns are deep copies, made after filtering and
   paging, so editing one never changes the next listing.
 
+  A read that fails for a reason unrelated to the file's content (`EMFILE`, `EIO`,
+  `MemoryError`) skips the record for that listing only and is never cached, so it can't hide
+  the record until the file changes. A stat failure other than "file gone" (an I/O error, a
+  dangling symlink) and a name that is not a regular file (a FIFO would block the listing
+  thread on `open()`) are skipped with a warning; names in these warnings are quoted and cut
+  to 120 characters. `archive/` goes through the same checks but is never kept in memory, so
+  an archived listing parses it every time, as before.
+
 ### Added
 
 - `scripts/bench_listing.py`: times `list_tasks_page_handler` cold and warm over a queue

@@ -335,16 +335,33 @@ _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 YAML_LOADER_NAME = _YAML_LOADER.__name__
 
 
-def _load_task_file(path: str) -> dict | None:
-    """Load a single YAML task file. Returns None on parse or type error."""
+def _parse_task_file(path: str) -> dict | None:
+    """Load a single YAML task file. Returns None on parse or type error.
+
+    Raises OSError and MemoryError, which say nothing about the file's content (EMFILE, EIO,
+    ENOMEM): a later read can succeed. The listing cache relies on the difference. It caches
+    a None against the file's stat identity, but never a read that failed, so a transient
+    failure hides a record from one listing only.
+    """
     try:
         with open(path) as f:
             # A safe loader either way: CSafeLoader and SafeLoader build plain types only.
             data = yaml.load(f, Loader=_YAML_LOADER)
-        if isinstance(data, dict):
-            return data
-        return None
+    except (OSError, MemoryError):
+        raise
     except Exception as e:
+        logger.warning("Skipping unparseable task file %s: %s", path, e)
+        return None
+    if isinstance(data, dict):
+        return data
+    return None
+
+
+def _load_task_file(path: str) -> dict | None:
+    """Load a single YAML task file. Returns None on a read, parse or type error."""
+    try:
+        return _parse_task_file(path)
+    except (OSError, MemoryError) as e:
         logger.warning("Skipping unparseable task file %s: %s", path, e)
         return None
 
@@ -372,9 +389,18 @@ def _load_dir_cached(directory: str, location: str, into: list[dict]) -> None:
 
     The records are shared with the cache. Callers must not mutate them; _public_tasks
     copies the rows a listing returns. The loader is looked up here, per call, so a test
-    that patches _load_task_file counts the cache's parses too.
+    that patches _parse_task_file counts the cache's parses too.
+
+    archive/ goes through the same loop but is never kept (audit F-04 of
+    task-queue-mcp-listing-cache-2026-12): it grows with every finished task, an archived
+    listing is rare and not latency-sensitive, and keeping it would hold every archived
+    record in memory for the life of the process after one such listing.
     """
-    into.extend(_RECORD_CACHE.load_dir(directory, location, _load_task_file))
+    into.extend(
+        _RECORD_CACHE.load_dir(
+            directory, location, _parse_task_file, keep=location != LOCATION_ARCHIVE
+        )
+    )
 
 
 def _load_all_tasks(
