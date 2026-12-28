@@ -56,7 +56,8 @@ _clock_ns = time.time_ns
 _stat = os.stat
 
 # A file that failed to parse, cached against its identity so the loader's warning is
-# logged once per identity rather than on every listing.
+# logged once per identity rather than on every listing. `archive/` is never kept, so an
+# unparseable archived file warns on every archived listing.
 _UNPARSEABLE = object()
 
 # Longest file name a warning quotes. Names come from the directory, so any writer chooses them.

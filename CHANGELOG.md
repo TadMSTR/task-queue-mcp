@@ -29,9 +29,9 @@ All notable changes to this project will be documented in this file.
      clock tick can leave an identical stat.
 
   Each listing still lists the directory and stats every file, so it costs one `stat` per
-  record. An unparseable file now logs its warning once per version of the file rather
-  than on every listing. Rows a listing returns are deep copies, made after filtering and
-  paging, so editing one never changes the next listing.
+  record. An unparseable file outside `archive/` now logs its warning once per version
+  of the file rather than on every listing. Rows a listing returns are deep copies, made
+  after filtering and paging, so editing one never changes the next listing.
 
   A read that fails for a reason unrelated to the file's content (`EMFILE`, `EIO`,
   `MemoryError`) skips the record for that listing only and is never cached, so it can't hide
