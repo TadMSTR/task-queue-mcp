@@ -2,6 +2,42 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.23.0] - 2026-12-28
+
+### Changed
+
+- **Listings re-parse only files that changed** (#1898 (id 1981)). `list_tasks`,
+  `GET /tasks` and `GET /queue/summary` (including its dead-letter count) used to parse every
+  task file on every call: 0.17 s on the live queue's 1,109 files, whatever the filters or
+  `limit`. A process-wide cache (`src/tools/record_cache.py`) now keeps parsed records and
+  re-parses a file only when its stat identity changes. A repeat listing on a copy of the
+  live queue went from 172 ms to 8 ms (1,000 records: 94 to 6 ms; 5,000: 467 to 20 ms;
+  `scripts/bench_listing.py`, median of 5). The YAML files remain the only source of
+  truth.
+
+  This reverses task-queue-read-perf-2026-09 p1, which rejected an mtime cache because
+  direct-YAML writers (task-dispatcher among them) bypass this server and a wrong
+  invalidation would serve stale state to a control plane. That concern stands, and the
+  cache answers it with three rules:
+  1. **Only listings use it.** `get_task`, every mutation, `_find_task`/`_find_in`, the
+     dedupe scan and re-read, and the announce marker all read from disk, as before.
+  2. **Not mtime alone.** A cached record is valid only while device, inode, size, mtime
+     and ctime are all unchanged. A tmp+rename writer gives a new inode; an in-place rewrite
+     moves ctime.
+  3. **The racy window.** A file whose mtime or ctime is less than 2 s before the listing
+     started is parsed every time and not cached, since two rewrites inside one coarse
+     clock tick can leave an identical stat.
+
+  Each listing still lists the directory and stats every file, so it costs one `stat` per
+  record. An unparseable file now logs its warning once per version of the file rather
+  than on every listing. Rows a listing returns are deep copies, made after filtering and
+  paging, so editing one never changes the next listing.
+
+### Added
+
+- `scripts/bench_listing.py`: times `list_tasks_page_handler` cold and warm over a queue
+  directory, or over a synthetic one it writes into an empty directory. Not run by CI.
+
 ## [0.22.0] - 2026-12-27
 
 ### Added
