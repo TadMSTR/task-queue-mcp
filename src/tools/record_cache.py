@@ -3,7 +3,9 @@ Parsed task records kept in memory for LISTING reads, validated by stat on every
 
 The YAML files stay the only source of truth. This cache only saves re-parsing a file whose
 stat identity has not changed since it was last parsed. Every listing still runs a scandir and
-a stat per file, so a change on disk is seen by the next listing, whoever made it.
+a stat per file, so a change on disk is seen by the next listing that sees the file, whoever
+made it. (A readdir that runs while a writer renames a new copy over a record can miss that
+name for one listing. That is older than this cache, which neither causes nor fixes it.)
 
 This reverses task-queue-read-perf-2026-09 p1, which rejected "an in-process cache of parsed
 tasks, invalidated by mtime or inotify": the queue has direct-YAML writers that bypass this

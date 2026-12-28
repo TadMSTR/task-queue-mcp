@@ -454,7 +454,10 @@ device, inode, size, mtime and ctime, all five. A file modified less than 2 s be
 listing started is parsed every time and not cached until it is older, because timestamps
 are too coarse to tell two writes inside one clock tick apart. Each listing still lists the
 directory and stats every file, so a change from any writer, including the dispatcher and
-other programs that write the YAML directly, shows in the next listing. The files remain the
+other programs that write the YAML directly, shows in the next listing that sees the file.
+One exception, older than the cache and not changed by it: a listing that reads the directory
+while a writer renames a new copy over a record can miss that record for that one listing.
+The files remain the
 only source of truth: nothing is written from the cache, and `get_task` and every mutation
 read the file from disk. A listing returns copies, so a caller can't edit the cached
 records. On a 1,109-record copy of the live queue a repeat listing took 8 ms against 172 ms
