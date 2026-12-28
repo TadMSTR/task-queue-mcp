@@ -448,6 +448,25 @@ its handler on a worker thread, as FastMCP already does for MCP tools, so a slow
 longer holds up other callers. Concurrent writes to one task are still serialised by its
 `fcntl` lock.
 
+**Listing cache (since v0.23.0).** `list_tasks`, `GET /tasks` and `GET /queue/summary` keep
+the records they parse in memory and re-parse only a file whose stat identity changed:
+device, inode, size, mtime and ctime, all five. A file modified less than 2 s before the
+listing started is parsed every time and not cached until it is older, because timestamps
+are too coarse to tell two writes inside one clock tick apart. Each listing still lists the
+directory and stats every file, so a change from any writer, including the dispatcher and
+other programs that write the YAML directly, shows in the next listing that sees the file.
+Two exceptions, each for one listing only. A listing that reads the directory while a writer
+renames a new copy over a record can miss that record (older than the cache and not changed by
+it). And a file the listing could not read (too many open files, an I/O error) is skipped with
+a warning and not cached, so the next listing reads it again. Only a file whose content is not
+a task is remembered as such, until it changes. A name that is not a regular file (a FIFO, a
+device node) is skipped with a warning, and `archive/` is read the same way but never kept in
+memory, since it grows with every finished task. The files remain the
+only source of truth: nothing is written from the cache, and `get_task` and every mutation
+read the file from disk. A listing returns copies, so a caller can't edit the cached
+records. On a 1,109-record copy of the live queue a repeat listing took 8 ms against 172 ms
+before.
+
 ### The operator sweep — `POST /tasks/{id}/update`
 
 The only path to a terminal transition on **another agent's** task. It exists because v0.8.0 closed the dishonest version: agents used to tidy up a stranded task by passing that agent's name as `actor`, which binding `actor` to a bearer token removes. Nothing else reaches it — `set_task_status` cannot make terminal transitions and the `update_task` *tool* now demands the resolved identity — so without this every stray would need the operator to intervene by hand.

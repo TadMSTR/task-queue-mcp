@@ -1,3 +1,4 @@
+import copy
 import fcntl
 import glob
 import hashlib
@@ -12,6 +13,7 @@ import yaml
 from pydantic_core import to_jsonable_python
 
 from src.tools import events
+from src.tools.record_cache import RecordCache
 
 logger = logging.getLogger(__name__)
 
@@ -333,16 +335,33 @@ _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 YAML_LOADER_NAME = _YAML_LOADER.__name__
 
 
-def _load_task_file(path: str) -> dict | None:
-    """Load a single YAML task file. Returns None on parse or type error."""
+def _parse_task_file(path: str) -> dict | None:
+    """Load a single YAML task file. Returns None on parse or type error.
+
+    Raises OSError and MemoryError, which say nothing about the file's content (EMFILE, EIO,
+    ENOMEM): a later read can succeed. The listing cache relies on the difference. It caches
+    a None against the file's stat identity, but never a read that failed, so a transient
+    failure hides a record from one listing only.
+    """
     try:
         with open(path) as f:
             # A safe loader either way: CSafeLoader and SafeLoader build plain types only.
             data = yaml.load(f, Loader=_YAML_LOADER)
-        if isinstance(data, dict):
-            return data
-        return None
+    except (OSError, MemoryError):
+        raise
     except Exception as e:
+        logger.warning("Skipping unparseable task file %s: %s", path, e)
+        return None
+    if isinstance(data, dict):
+        return data
+    return None
+
+
+def _load_task_file(path: str) -> dict | None:
+    """Load a single YAML task file. Returns None on a read, parse or type error."""
+    try:
+        return _parse_task_file(path)
+    except (OSError, MemoryError) as e:
         logger.warning("Skipping unparseable task file %s: %s", path, e)
         return None
 
@@ -359,6 +378,31 @@ def _load_dir(directory: str, location: str, into: list[dict]) -> None:
             into.append(task)
 
 
+# Listing reads only: see record_cache.py for the three rules that keep it correct with
+# direct-YAML writers. _load_dir, _find_task/_find_in and every read-modify-write path read
+# disk and never touch it.
+_RECORD_CACHE = RecordCache()
+
+
+def _load_dir_cached(directory: str, location: str, into: list[dict]) -> None:
+    """_load_dir for listings: records re-parsed only when their file's stat changed.
+
+    The records are shared with the cache. Callers must not mutate them; _public_tasks
+    copies the rows a listing returns. The loader is looked up here, per call, so a test
+    that patches _parse_task_file counts the cache's parses too.
+
+    archive/ goes through the same loop but is never kept (audit F-04 of
+    task-queue-mcp-listing-cache-2026-12): it grows with every finished task, an archived
+    listing is rare and not latency-sensitive, and keeping it would hold every archived
+    record in memory for the life of the process after one such listing.
+    """
+    into.extend(
+        _RECORD_CACHE.load_dir(
+            directory, location, _parse_task_file, keep=location != LOCATION_ARCHIVE
+        )
+    )
+
+
 def _load_all_tasks(
     queue_dir: str,
     include_archived: bool = False,
@@ -370,6 +414,10 @@ def _load_all_tasks(
     Attaches _path and _location to each task dict for internal use; both are stripped
     before anything is returned to a caller or written back to disk.
 
+    LISTING READS ONLY. The records come from _RECORD_CACHE and are shared with it: read
+    them, never mutate them, and never use this to find a record to write. That is
+    _find_task's job, and it reads disk.
+
     Both opt-ins default off, and dead letters are deliberately the stricter of the two:
     an archived record is finished work, but a dead letter is *unfinished* work that no
     longer has a route, and it must never land in the `list_tasks` sweep an agent uses as
@@ -377,7 +425,7 @@ def _load_all_tasks(
     """
     tasks: list[dict] = []
     for directory, location in _queue_dirs(queue_dir, include_archived, include_dead_letters):
-        _load_dir(directory, location, tasks)
+        _load_dir_cached(directory, location, tasks)
     return tasks
 
 
@@ -490,6 +538,13 @@ def _public_tasks(tasks: list[dict]) -> list[dict]:
     """
     _public_task over a listing, per record: one that raises is skipped and logged.
 
+    Each row is a DEEP copy. A listing's records are shared with _RECORD_CACHE, and
+    _public_task's new top-level dict still shares payload, history and result with them,
+    so a caller that edited a returned row would otherwise edit the next listing's answer.
+    Copying here, after filtering and paging, copies at most one page (LIST_PAGE_MAX rows)
+    rather than every record parsed (option (b) of the listing-cache plan; a deepcopy per
+    cached record would cost a copy of the whole queue on every listing).
+
     Each row is also encoded once here, the way the transports will encode the list, so a
     record that can't be (a YAML alias that refers to itself) drops out alone instead of
     failing the whole result when FastMCP or the HTTP route serialises it.
@@ -497,7 +552,7 @@ def _public_tasks(tasks: list[dict]) -> list[dict]:
     public = []
     for task in tasks:
         try:
-            row = _public_task(task)
+            row = copy.deepcopy(_public_task(task))
             to_jsonable_python(row, fallback=str)
             public.append(row)
         except Exception as exc:  # per-record guard: logged, not swallowed
@@ -592,7 +647,8 @@ def _not_found(queue_dir: str, task_id: str) -> dict:
 def count_dead_letters(queue_dir: str) -> int:
     """How many records sit in dead-letters/. Used by the /queue/summary route."""
     records: list[dict] = []
-    _load_dir(os.path.join(queue_dir, DEAD_LETTER_DIRNAME), LOCATION_DEAD_LETTER, records)
+    # A count, so the cached read is enough (listing-only, rule 1 in record_cache.py).
+    _load_dir_cached(os.path.join(queue_dir, DEAD_LETTER_DIRNAME), LOCATION_DEAD_LETTER, records)
     return len(records)
 
 
@@ -1077,6 +1133,9 @@ def _absorb_into_open(
     belongs to the requeue path, never to a producer.
     """
     records: list[dict] = []
+    # Read from disk, not _RECORD_CACHE. The cache would be safe here (each candidate is
+    # re-found and re-read under _task_lock before anything is written), but this is a
+    # submit-time cost, not a listing one, so it stays on the plain path.
     _load_dir(queue_dir, LOCATION_QUEUE, records)
     candidates = [r for r in records if _dedupe_match(r, source_agent, target_agent, dedupe_key)]
     candidates.sort(key=_created_sort_key)

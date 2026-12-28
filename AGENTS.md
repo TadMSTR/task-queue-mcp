@@ -52,6 +52,10 @@ src/
                     _load_task_file (CSafeLoader), never yaml.safe_load; find one id
                     with _find_task (filename fast path + full-scan fallback), never
                     a filename-only lookup
+    record_cache.py parsed records for LISTINGS only (_load_all_tasks), validated by
+                    stat identity + a 2 s racy window. Anything that acts on a record
+                    reads disk; listing rows are deep-copied in _public_tasks
+scripts/            bench_listing.py: cold/warm listing benchmark (not run by CI)
 tests/              pytest tests; conftest.py strips every credential variable first
 Dockerfile          Container image — TASK_QUEUE_DIR must be a mounted volume
 .github/workflows/  ci.yml: tests + a `docker` job that builds and smoke-tests the image;
