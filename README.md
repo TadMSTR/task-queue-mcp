@@ -96,7 +96,7 @@ A build agent queues a `pre_audit` task to itself when a build finishes, and the
 | no `originating_task_id` | a fixer is not a return; the round ledger would read it as one |
 | `requires_approval` is false | an approval gate on a self-addressed fixer is a stall |
 
-`handoff_seq` is refused on every other type. `source_agent` is bound to the caller's bearer token, so the first rule means an agent cannot queue a fixer for another agent. That binding holds against mistakes and prompt injection, not against a process running as the same uid that reads another agent's token: every agent except steward runs as one uid. The dispatcher re-checks every rule, because a queue file can be written without going through this server.
+`handoff_seq` is refused on every other type. `source_agent` is bound to the caller's bearer token, so the first rule means an agent cannot queue a fixer for another agent. That binding holds against mistakes and prompt injection, not against a process running as the same uid that reads another agent's token: every agent runs as one uid. The dispatcher re-checks every rule, because a queue file can be written without going through this server.
 
 #### `fixcheck`: a repo's code-review fix check (since v0.18.0)
 
@@ -448,10 +448,11 @@ its handler on a worker thread, as FastMCP already does for MCP tools, so a slow
 longer holds up other callers. Concurrent writes to one task are still serialised by its
 `fcntl` lock.
 
-**Listing cache (since v0.23.0).** `list_tasks`, `GET /tasks` and `GET /queue/summary` keep
-the records they parse in memory and re-parse only a file whose stat identity changed:
-device, inode, size, mtime and ctime, all five. A file modified less than 2 s before the
-listing started is parsed every time and not cached until it is older, because timestamps
+**Listing cache (since v0.23.0).** `list_tasks`, `GET /tasks` and `GET /queue/summary`
+(its `dead_letters` count included) keep the records they parse in one process-wide cache
+and re-parse only a file whose stat identity changed: device, inode, size, mtime and ctime,
+all five. A file whose mtime or ctime is less than 2 s before the listing started is parsed
+every time and not cached until it is older, because timestamps
 are too coarse to tell two writes inside one clock tick apart. Each listing still lists the
 directory and stats every file, so a change from any writer, including the dispatcher and
 other programs that write the YAML directly, shows in the next listing that sees the file.
@@ -462,8 +463,8 @@ a warning and not cached, so the next listing reads it again. Only a file whose 
 a task is remembered as such, until it changes. A name that is not a regular file (a FIFO, a
 device node) is skipped with a warning, and `archive/` is read the same way but never kept in
 memory, since it grows with every finished task. The files remain the
-only source of truth: nothing is written from the cache, and `get_task` and every mutation
-read the file from disk. A listing returns copies, so a caller can't edit the cached
+only source of truth: nothing is written from the cache, and `get_task`, every mutation and
+the `dedupe_key` scan read the file from disk. A listing returns copies, so a caller can't edit the cached
 records. On a 1,109-record copy of the live queue a repeat listing took 8 ms against 172 ms
 before.
 
