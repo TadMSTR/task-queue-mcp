@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # Set by the publish workflow to the release tag and commit. The defaults mark a local
 # build, so `docker inspect` never reports a version an image was not cut from (vikunja#362).
